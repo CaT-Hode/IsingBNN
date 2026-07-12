@@ -1,0 +1,30 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.uv-cache/
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv/
+.venv-*/
+
+# Runtime artifacts
+outputs/
+data/
+*.log
+
+# Local agent and isolated-worktree state
+.agents/
+.codex/
+.worktrees/
+
+# Generated manuscript and rendering artifacts
+_iedm_*_render/
+*.docx
+docs.zip

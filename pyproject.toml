@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trainingaccelerate"
+version = "0.1.0"
+description = "Modern training and evaluation toolkit for Ising-accelerated binary neural networks."
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "einops>=0.8.2",
+    "matplotlib>=3.10.8",
+    "numpy>=2.0.0",
+    "timm>=1.0.26",
+    "torch>=2.4.0",
+    "torchinfo>=1.8.0",
+    "torchvision>=0.19.0",
+    "tqdm>=4.67.3",
+    "triton-windows==3.2.0.post21 ; sys_platform == 'win32'",
+]
+
+[project.scripts]
+trainingaccelerate = "main:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.5",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.setuptools]
+py-modules = ["main", "training", "data_pipeline"]
+
+[tool.setuptools.packages.find]
+include = ["models*", "solver*", "tools*"]
+
+[tool.uv]
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu124" }
+torchvision = { index = "pytorch-cu124" }

@@ -1,0 +1,12 @@
+[training]
+mode = "ising"
+dataset = "mnist"
+epochs = 5
+batch_size = 128
+num_workers = 2
+ising_sweeps = 150
+ising_beta_init = 0.1
+ising_beta_final = 5.0
+ising_update_prob = 0.3
+ising_eta = 0.2
+ising_gamma = 0.01

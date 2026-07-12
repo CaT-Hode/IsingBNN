@@ -1,0 +1,1187 @@
+from __future__ import annotations
+
+import json
+import math
+import random
+import shutil
+import sys
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from copy import deepcopy
+
+import numpy as np
+import torch
+from torch.optim import lr_scheduler
+from tqdm import tqdm
+
+from data_pipeline import build_dataloaders, build_test_loader
+from main import build_criterion, build_model, build_optimizers, learning_rate_details, resolve_model_variant
+from models.bnn import BinaryConv2d, BinaryLinear, configure_binary_layers_for_ising
+
+
+def _progress_kwargs(*, leave: bool = False) -> dict:
+    return {
+        "leave": leave,
+        "dynamic_ncols": True,
+        "ascii": True,
+        "mininterval": 2.0,
+        "maxinterval": 5.0,
+        "disable": not sys.stderr.isatty(),
+    }
+
+
+def _log(message: str) -> None:
+    print(message, flush=True)
+
+
+def _sync_if_cuda(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+class _ComputeProfiler:
+    def __init__(self, model, *, mode: str, scale_mode: str, interval: int):
+        self.mode = mode
+        self.scale_mode = scale_mode
+        self.interval = max(1, int(interval))
+        self.active = False
+        self.current_batch_index = 0
+        self.epoch = {}
+        self.handles = []
+        for name, module in model.named_modules():
+            if isinstance(module, (BinaryConv2d, BinaryLinear)):
+                self.handles.append(module.register_forward_hook(self._hook(name)))
+
+    def close(self) -> None:
+        for handle in self.handles:
+            handle.remove()
+        self.handles.clear()
+
+    def begin_epoch(self) -> None:
+        self.epoch = {}
+
+    def begin_batch(self, batch_index: int) -> None:
+        self.current_batch_index = batch_index
+        self.active = batch_index % self.interval == 0
+
+    def end_batch(self) -> None:
+        self.active = False
+
+    def _hook(self, name):
+        def hook(module, inputs, output):
+            if not self.active:
+                return
+            x = inputs[0]
+            if isinstance(module, BinaryConv2d):
+                B = int(x.shape[0])
+                K = int(module.out_channels)
+                kernel_h, kernel_w = module.kernel_size
+                D = int((module.in_channels // module.groups) * kernel_h * kernel_w)
+                L = int(output.shape[2] * output.shape[3])
+                layer_type = "BinaryConv2d"
+            elif isinstance(module, BinaryLinear):
+                B = int(x.shape[0])
+                K = int(module.out_features)
+                D = int(module.in_features)
+                L = 1
+                layer_type = "BinaryLinear"
+            else:
+                return
+            forward_mac = B * L * K * D
+            backward_input_mac = forward_mac
+            if self.mode == "ising" and self.scale_mode == "frozen_scale_control":
+                effective_weight_grad_required = False
+                effective_weight_grad_mac = 0
+            else:
+                # Classic and actual Ising both build an effective weight requiring
+                # gradient: classic via STE shadow weights, Ising via learnable scale.
+                effective_weight_grad_required = True
+                effective_weight_grad_mac = forward_mac
+            binary_weight_elements = K * D
+            payload = self.epoch.setdefault(
+                name,
+                {
+                    "layer_type": layer_type,
+                    "count": 0,
+                    "B": B,
+                    "L": L,
+                    "D": D,
+                    "K": K,
+                    "forward_mac": 0.0,
+                    "backward_input_mac": 0.0,
+                    "effective_weight_grad_mac": 0.0,
+                    "binary_weight_adamw_element_ops": 0.0,
+                    "binary_weight_adamw_skipped_element_ops": 0.0,
+                    "effective_weight_grad_required": effective_weight_grad_required,
+                },
+            )
+            payload["count"] += 1
+            payload["forward_mac"] += float(forward_mac)
+            payload["backward_input_mac"] += float(backward_input_mac)
+            payload["effective_weight_grad_mac"] += float(effective_weight_grad_mac)
+            if self.mode == "classic":
+                payload["binary_weight_adamw_element_ops"] += float(binary_weight_elements)
+            elif self.mode == "ising":
+                payload["binary_weight_adamw_skipped_element_ops"] += float(binary_weight_elements)
+            payload["effective_weight_grad_required"] = (
+                payload["effective_weight_grad_required"] or effective_weight_grad_required
+            )
+        dynamo = getattr(torch, "_dynamo", None)
+        if dynamo is not None and hasattr(dynamo, "disable"):
+            return dynamo.disable(hook)
+        return hook
+
+    def summary(self) -> dict | None:
+        if not self.epoch:
+            return None
+        layers = {}
+        totals = {
+            "forward_mac": 0.0,
+            "backward_input_mac": 0.0,
+            "effective_weight_grad_mac": 0.0,
+            "autograd_backward_mac_proxy": 0.0,
+            "binary_weight_adamw_element_ops": 0.0,
+            "binary_weight_adamw_skipped_element_ops": 0.0,
+        }
+        effective_weight_grad_required = False
+        for name, payload in self.epoch.items():
+            count = max(payload["count"], 1)
+            layer_payload = dict(payload)
+            layer_payload["forward_mac_per_profiled_batch"] = payload["forward_mac"] / count
+            layer_payload["backward_input_mac_per_profiled_batch"] = payload["backward_input_mac"] / count
+            layer_payload["effective_weight_grad_mac_per_profiled_batch"] = payload["effective_weight_grad_mac"] / count
+            layer_payload["autograd_backward_mac_proxy_per_profiled_batch"] = (
+                layer_payload["backward_input_mac_per_profiled_batch"]
+                + layer_payload["effective_weight_grad_mac_per_profiled_batch"]
+            )
+            layers[name] = layer_payload
+            totals["forward_mac"] += payload["forward_mac"]
+            totals["backward_input_mac"] += payload["backward_input_mac"]
+            totals["effective_weight_grad_mac"] += payload["effective_weight_grad_mac"]
+            totals["binary_weight_adamw_element_ops"] += payload["binary_weight_adamw_element_ops"]
+            totals["binary_weight_adamw_skipped_element_ops"] += payload["binary_weight_adamw_skipped_element_ops"]
+            effective_weight_grad_required = effective_weight_grad_required or payload["effective_weight_grad_required"]
+        totals["autograd_backward_mac_proxy"] = totals["backward_input_mac"] + totals["effective_weight_grad_mac"]
+        return {
+            "enabled": True,
+            "interval": self.interval,
+            "mode": self.mode,
+            "scale_mode": self.scale_mode,
+            "effective_weight_grad_required": effective_weight_grad_required,
+            "layers": layers,
+            "totals": totals,
+        }
+
+
+@dataclass
+class TrainConfig:
+    experiment_name: str | None = None
+    mode: str = "ising"
+    dataset: str = "mnist"
+    model_variant: str = "mnist_tiny_cnn"
+    epochs: int = 5
+    batch_size: int = 128
+    lr: float | None = None
+    data_dir: str = "./data"
+    num_workers: int = 2
+    drop_last_train: bool = True
+    seed: int | None = None
+    history_path: str | None = None
+    checkpoint_path: str | None = None
+    status_path: str | None = None
+    resume_from: str | None = None
+    ema_decay: float | None = None
+    weight_decay: float = 1e-4
+    stem_dropout: float = 0.08
+    head_dropout: float = 0.2
+    label_smoothing: float = 0.0
+    ising_sweeps: int = 300
+    ising_beta_init: float = 0.1
+    ising_beta_final: float = 5.0
+    ising_beta_sweep_schedule: str = "cosine"
+    ising_beta_init_schedule: str = "constant"
+    ising_beta_init_end: float | None = None
+    ising_update_prob: float = 0.3
+    ising_update_mode: str = "probabilistic"
+    ising_step_interval: int | None = None
+    ising_eta: float = 0.4
+    ising_gamma: float | None = None
+    ising_eta_schedule: str = "lr_ratio"
+    ising_target_domain: str = "binary_unscaled"
+    ising_force_scale_mode: str = "theoretical_bound"
+    ising_force_bound_coeff: float | None = None
+    ising_force_target_bound: float | None = None
+    ising_diagnostics: bool = False
+    ising_diagnostics_interval: int = 1
+    ising_int_mac_diagnostics: bool = False
+    ising_int_mac_diagnostics_interval: int = 1
+    ising_int_mac_force_multiplier: float = -2.0
+    ising_int_mac_beta_multiplier: float = 1.0
+    ising_coupling_quant_method: str = "none"
+    ising_coupling_quant_bits: int = 8
+    ising_coupling_quant_target: str = "both"
+    compute_profile: bool = False
+    compute_profile_interval: int = 1
+    compute_profile_scale_mode: str = "actual"
+    compile_model: bool = False
+    compile_backend: str = "inductor"
+    compile_mode: str | None = None
+    compile_fullgraph: bool = False
+    compile_dynamic: bool | None = None
+    max_train_batches_per_epoch: int | None = None
+    max_test_batches: int | None = None
+
+
+@dataclass
+class TestConfig:
+    checkpoint_path: str
+    dataset: str | None = None
+    model_variant: str | None = None
+    batch_size: int = 128
+    data_dir: str = "./data"
+    num_workers: int = 2
+    compile_model: bool = False
+    compile_backend: str = "inductor"
+    compile_mode: str | None = None
+    compile_fullgraph: bool = False
+    compile_dynamic: bool | None = None
+
+
+def default_history_path(config: TrainConfig) -> str:
+    return _run_path(config, "history.json", "history", ".json")
+
+
+def default_checkpoint_path(config: TrainConfig) -> str:
+    return _run_path(config, "checkpoint.pt", "checkpoints", ".pt")
+
+
+def default_latest_checkpoint_path(config: TrainConfig) -> str:
+    return _run_path(config, "checkpoint_latest.pt", "checkpoints", "_latest.pt")
+
+
+def default_best_checkpoint_path(config: TrainConfig) -> str:
+    return _run_path(config, "checkpoint_best.pt", "checkpoints", "_best.pt")
+
+
+def _run_path(config: TrainConfig, run_name: str, folder: str, suffix: str) -> str:
+    if config.experiment_name:
+        return f"outputs/runs/{config.experiment_name}/{run_name}"
+    return f"outputs/{folder}/{config.dataset}_{config.mode}{suffix}"
+
+
+def alias_checkpoint_paths(config: TrainConfig, checkpoint_path: str) -> tuple[str, str]:
+    source = Path(checkpoint_path)
+    if checkpoint_path == default_checkpoint_path(config):
+        return default_latest_checkpoint_path(config), default_best_checkpoint_path(config)
+    return (
+        str(source.with_name(f"{source.stem}_latest{source.suffix}")),
+        str(source.with_name(f"{source.stem}_best{source.suffix}")),
+    )
+
+
+def get_device() -> torch.device:
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def _set_random_seed(seed: int | None) -> None:
+    if seed is None:
+        return
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def evaluate_model(model, data_loader, device, *, max_batches: int | None = None) -> float:
+    model.eval()
+    correct = 0
+    total = 0
+    progress = tqdm(data_loader, desc="[Test]", **_progress_kwargs(leave=False))
+    with torch.no_grad():
+        for batch_index, (data, target) in enumerate(progress):
+            if max_batches is not None and batch_index >= max_batches:
+                break
+            data = data.to(device)
+            target = target.to(device)
+            output = model(data)
+            predictions = output.argmax(dim=1, keepdim=True)
+            correct += predictions.eq(target.view_as(predictions)).sum().item()
+            total += target.size(0)
+            progress.set_postfix(Acc=f"{100.0 * correct / total:.2f}%")
+    return 100.0 * correct / total if total else 0.0
+
+
+def _build_ema_model(model, decay: float | None):
+    if decay is None:
+        return None
+    ema_model = deepcopy(model)
+    ema_model.eval()
+    for parameter in ema_model.parameters():
+        parameter.requires_grad_(False)
+    return ema_model
+
+
+def _update_ema_model(ema_model, model, decay: float | None) -> None:
+    if ema_model is None or decay is None:
+        return
+    with torch.no_grad():
+        ema_parameters = dict(ema_model.named_parameters())
+        model_parameters = dict(model.named_parameters())
+        for key, ema_tensor in ema_parameters.items():
+            model_tensor = model_parameters[key].detach()
+            ema_tensor.mul_(decay).add_(model_tensor, alpha=1.0 - decay)
+
+        ema_buffers = dict(ema_model.named_buffers())
+        model_buffers = dict(model.named_buffers())
+        for key, ema_tensor in ema_buffers.items():
+            ema_tensor.copy_(model_buffers[key].detach())
+
+
+def _compute_ema_decay(target_decay: float | None, update_step: int) -> float | None:
+    if target_decay is None:
+        return None
+    warmup_decay = (1.0 + update_step) / (10.0 + update_step)
+    return min(target_decay, warmup_decay)
+
+
+def _memory_stats(device: torch.device) -> dict:
+    if device.type != "cuda":
+        return {
+            "peak_memory_allocated_mb": 0.0,
+            "peak_memory_reserved_mb": 0.0,
+        }
+    mb = 1024 ** 2
+    return {
+        "peak_memory_allocated_mb": round(torch.cuda.max_memory_allocated(device) / mb, 2),
+        "peak_memory_reserved_mb": round(torch.cuda.max_memory_reserved(device) / mb, 2),
+    }
+
+
+def _effective_compile_dynamic(config) -> bool | None:
+    dynamic = getattr(config, "compile_dynamic", None)
+    if dynamic is None:
+        return True
+    return dynamic
+
+
+def _configure_torch_compile_for_project() -> list[str]:
+    changes = []
+    try:
+        if torch.get_float32_matmul_precision() != "high":
+            torch.set_float32_matmul_precision("high")
+            changes.append("float32_matmul_precision=high")
+    except Exception as exc:
+        _log(
+            "WARNING: could not adjust torch float32 matmul precision "
+            f"({type(exc).__name__}: {exc})."
+        )
+
+    dynamo = getattr(torch, "_dynamo", None)
+    dynamo_config = getattr(dynamo, "config", None)
+    inductor = getattr(torch, "_inductor", None)
+    inductor_config = getattr(inductor, "config", None)
+
+    if inductor_config is not None and sys.platform == "win32":
+        try:
+            if getattr(inductor_config.cpp, "vec_isa_ok", None) is not False:
+                inductor_config.cpp.vec_isa_ok = False
+                changes.append("inductor.cpp.vec_isa_ok=False")
+        except Exception as exc:
+            _log(
+                "WARNING: could not adjust torch._inductor "
+                f"cpp.vec_isa_ok ({type(exc).__name__}: {exc})."
+            )
+        try:
+            if getattr(inductor_config, "disable_cpp_codegen", None) is not True:
+                inductor_config.disable_cpp_codegen = True
+                changes.append("inductor.disable_cpp_codegen=True")
+        except Exception as exc:
+            _log(
+                "WARNING: could not adjust torch._inductor "
+                f"disable_cpp_codegen ({type(exc).__name__}: {exc})."
+            )
+
+    if dynamo_config is not None:
+        dynamic_shape_settings = {
+            "force_parameter_static_shapes": False,
+            "force_nn_module_property_static_shapes": False,
+        }
+        for name, target_value in dynamic_shape_settings.items():
+            if not hasattr(dynamo_config, name):
+                continue
+            try:
+                if getattr(dynamo_config, name) != target_value:
+                    setattr(dynamo_config, name, target_value)
+                    changes.append(f"{name}={target_value}")
+            except Exception as exc:
+                _log(
+                    "WARNING: could not adjust torch._dynamo "
+                    f"{name} ({type(exc).__name__}: {exc})."
+                )
+
+        if hasattr(dynamo_config, "cache_size_limit"):
+            try:
+                if dynamo_config.cache_size_limit < 64:
+                    dynamo_config.cache_size_limit = 64
+                    changes.append("cache_size_limit=64")
+            except Exception as exc:
+                _log(
+                    "WARNING: could not adjust torch._dynamo "
+                    f"cache_size_limit ({type(exc).__name__}: {exc})."
+                )
+    return changes
+
+
+def _compile_model_if_requested(model, config) -> tuple[object, bool]:
+    if not getattr(config, "compile_model", False):
+        return model, False
+    if not hasattr(torch, "compile"):
+        raise RuntimeError("torch.compile is unavailable, but compile_model=True was requested.")
+    effective_dynamic = _effective_compile_dynamic(config)
+    compile_changes = _configure_torch_compile_for_project()
+    try:
+        compiled_model = torch.compile(
+            model,
+            backend=config.compile_backend,
+            mode=config.compile_mode,
+            fullgraph=config.compile_fullgraph,
+            dynamic=effective_dynamic,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"torch.compile setup failed with compile_model=True ({type(exc).__name__}: {exc})."
+        ) from exc
+    if compile_changes:
+        _log("torch.compile project settings: " + ", ".join(compile_changes))
+    _log(
+        "torch.compile enabled: "
+        f"backend={config.compile_backend} "
+        f"mode={config.compile_mode} "
+        f"fullgraph={config.compile_fullgraph} "
+        f"dynamic={effective_dynamic} "
+        f"requested_dynamic={config.compile_dynamic}"
+    )
+    return compiled_model, True
+
+
+def _ising_hooks_have_backward_data(ising_optimizer) -> bool:
+    if ising_optimizer is None:
+        return True
+    return any(
+        "X" in record and "Z" in record and "dZ" in record
+        for record in ising_optimizer.record.values()
+    )
+
+
+def _forward_backward(forward_model, criterion, data, target):
+    output = forward_model(data)
+    loss = criterion(output, target)
+    loss.backward()
+    return output, loss
+
+
+def _update_ising_eta(ising_optimizer, schedule: str, initial_eta: float, initial_lr: float, next_lr: float) -> None:
+    if ising_optimizer is None:
+        return
+    match schedule:
+        case "legacy_decay":
+            ising_optimizer.eta *= 0.92
+        case "lr_ratio":
+            if initial_lr <= 0:
+                raise ValueError("initial_lr must be positive for lr_ratio Ising eta scheduling")
+            ising_optimizer.eta = initial_eta * (next_lr / initial_lr)
+        case "constant":
+            ising_optimizer.eta = initial_eta
+        case _:
+            raise ValueError(f"Unsupported ising_eta_schedule: {schedule}")
+
+
+def _resolve_ising_beta_init(config: TrainConfig, relative_epoch: int) -> float | None:
+    if config.mode != "ising":
+        return None
+    match config.ising_beta_init_schedule:
+        case "constant":
+            return config.ising_beta_init
+        case "linear_epoch":
+            beta_end = config.ising_beta_init if config.ising_beta_init_end is None else config.ising_beta_init_end
+            progress = relative_epoch / max(config.epochs - 1, 1)
+            return config.ising_beta_init + (beta_end - config.ising_beta_init) * progress
+        case "cosine_epoch":
+            beta_end = config.ising_beta_init if config.ising_beta_init_end is None else config.ising_beta_init_end
+            progress = relative_epoch / max(config.epochs - 1, 1)
+            return config.ising_beta_init + (beta_end - config.ising_beta_init) * math.sin(0.5 * math.pi * progress)
+        case _:
+            raise ValueError(f"Unsupported ising_beta_init_schedule: {config.ising_beta_init_schedule}")
+
+
+def _update_ising_beta_schedule(ising_optimizer, config: TrainConfig, relative_epoch: int) -> float | None:
+    if ising_optimizer is None:
+        return None
+    beta_init = _resolve_ising_beta_init(config, relative_epoch)
+    if beta_init is None:
+        return None
+    solver = ising_optimizer.ising_solver
+    if hasattr(solver, "set_beta_schedule"):
+        solver.set_beta_schedule(
+            beta_init=beta_init,
+            beta_final=config.ising_beta_final,
+            beta_schedule=config.ising_beta_sweep_schedule,
+        )
+    else:
+        solver.beta_init = beta_init
+        solver.beta_final = config.ising_beta_final
+        if config.ising_beta_sweep_schedule == "linear":
+            solver._betas = torch.linspace(solver.beta_init, solver.beta_final, solver.num_sweeps, device=solver.device)
+        elif config.ising_beta_sweep_schedule == "cosine":
+            progress = torch.linspace(0.0, 1.0, solver.num_sweeps, device=solver.device)
+            solver._betas = solver.beta_init + (solver.beta_final - solver.beta_init) * (
+                torch.sin(0.5 * torch.pi * progress)
+            )
+        else:
+            raise ValueError(f"Unsupported ising_beta_sweep_schedule: {config.ising_beta_sweep_schedule}")
+    return beta_init
+
+
+def _epoch_history(
+    *,
+    epoch: int,
+    avg_loss: float,
+    raw_test_acc: float,
+    ema_test_acc: float | None,
+    best_test_acc: float,
+    current_lr: float,
+    current_ising_eta: float | None,
+    current_ising_beta_init: float | None,
+    current_ising_layer_force_scales: dict | None,
+    current_ising_diagnostics: dict | None,
+    current_ising_int_mac_diagnostics: dict | None,
+    current_ising_quantization_stats: dict | None,
+    current_ising_compute_stats: dict | None,
+    compute_profile_summary: dict | None,
+    config: TrainConfig,
+    compile_active: bool,
+    train_batches_per_epoch: int,
+    measured_train_batches: int,
+    epoch_duration_sec: float,
+    forward_total_sec: float,
+    backward_total_sec: float,
+    adam_step_total_sec: float,
+    ising_step_count: int,
+    ising_step_total_sec: float,
+    device: torch.device,
+) -> dict:
+    ising_ratio = ising_step_total_sec / epoch_duration_sec if epoch_duration_sec > 0 else 0.0
+    return {
+        "epoch": epoch,
+        "model_variant": config.model_variant,
+        "seed": config.seed,
+        "train_loss": avg_loss,
+        "test_acc": raw_test_acc,
+        "raw_test_acc": raw_test_acc,
+        "ema_test_acc": ema_test_acc,
+        "best_test_acc_so_far": best_test_acc,
+        "lr": current_lr,
+        "drop_last_train": config.drop_last_train,
+        "train_batches_per_epoch": train_batches_per_epoch,
+        "measured_train_batches": measured_train_batches,
+        "max_train_batches_per_epoch": config.max_train_batches_per_epoch,
+        "max_test_batches": config.max_test_batches,
+        "ising_eta": current_ising_eta,
+        "ising_eta_schedule": config.ising_eta_schedule if config.mode == "ising" else None,
+        "ising_gamma_ignored": config.ising_gamma is not None if config.mode == "ising" else None,
+        "ising_gamma_ignored_value": config.ising_gamma if config.mode == "ising" else None,
+        "ising_beta_init_current": current_ising_beta_init,
+        "ising_beta_init_schedule": config.ising_beta_init_schedule if config.mode == "ising" else None,
+        "ising_beta_init_end": config.ising_beta_init_end if config.mode == "ising" else None,
+        "ising_beta_final": config.ising_beta_final if config.mode == "ising" else None,
+        "ising_beta_sweep_schedule": config.ising_beta_sweep_schedule if config.mode == "ising" else None,
+        "ising_update_prob": config.ising_update_prob if config.mode == "ising" else None,
+        "acceptance_probability": config.ising_update_prob if config.mode == "ising" else None,
+        "ising_update_mode": config.ising_update_mode if config.mode == "ising" else None,
+        "ising_step_interval": config.ising_step_interval if config.mode == "ising" else None,
+        "ising_target_domain": config.ising_target_domain if config.mode == "ising" else None,
+        "ising_force_scale_mode": config.ising_force_scale_mode if config.mode == "ising" else None,
+        "ising_force_bound_coeff": config.ising_force_bound_coeff if config.mode == "ising" else None,
+        "ising_force_target_bound": config.ising_force_target_bound if config.mode == "ising" else None,
+        "ising_coupling_quant_method": config.ising_coupling_quant_method if config.mode == "ising" else None,
+        "ising_coupling_quant_bits": config.ising_coupling_quant_bits if config.mode == "ising" else None,
+        "ising_coupling_quant_target": config.ising_coupling_quant_target if config.mode == "ising" else None,
+        "ignored_force_scale_multiplier": (
+            (config.ising_force_bound_coeff is not None or config.ising_force_target_bound is not None)
+            if config.mode == "ising"
+            else None
+        ),
+        "ising_layer_force_scales": current_ising_layer_force_scales,
+        "ising_diagnostics_enabled": config.ising_diagnostics if config.mode == "ising" else None,
+        "ising_diagnostics_interval": config.ising_diagnostics_interval if config.mode == "ising" else None,
+        "ising_diagnostics": current_ising_diagnostics,
+        "ising_int_mac_diagnostics_enabled": config.ising_int_mac_diagnostics if config.mode == "ising" else None,
+        "ising_int_mac_diagnostics_interval": config.ising_int_mac_diagnostics_interval if config.mode == "ising" else None,
+        "ising_int_mac_force_multiplier": config.ising_int_mac_force_multiplier if config.mode == "ising" else None,
+        "ising_int_mac_beta_multiplier": config.ising_int_mac_beta_multiplier if config.mode == "ising" else None,
+        "ising_int_mac_diagnostics": current_ising_int_mac_diagnostics,
+        "ising_quantization_stats": current_ising_quantization_stats,
+        "ising_compute_stats": current_ising_compute_stats,
+        "ising_step_count": ising_step_count,
+        "ising_step_total_sec": round(ising_step_total_sec, 4),
+        "ising_step_avg_sec": round(ising_step_total_sec / ising_step_count, 6) if ising_step_count else 0.0,
+        "ising_step_time_ratio": round(ising_ratio, 6),
+        "compute_profile_enabled": config.compute_profile,
+        "compute_profile_interval": config.compute_profile_interval,
+        "compute_profile_scale_mode": config.compute_profile_scale_mode,
+        "compute_profile": compute_profile_summary,
+        "forward_total_sec": round(forward_total_sec, 4),
+        "backward_total_sec": round(backward_total_sec, 4),
+        "adam_step_total_sec": round(adam_step_total_sec, 4),
+        "compile_model": config.compile_model,
+        "compile_active": compile_active,
+        "compile_backend": config.compile_backend if config.compile_model else None,
+        "compile_mode": config.compile_mode if config.compile_model else None,
+        "compile_fullgraph": config.compile_fullgraph if config.compile_model else None,
+        "compile_dynamic": config.compile_dynamic if config.compile_model else None,
+        "compile_dynamic_effective": _effective_compile_dynamic(config) if config.compile_model else None,
+        "ema_decay": config.ema_decay,
+        "epoch_duration_sec": round(epoch_duration_sec, 4),
+        **_memory_stats(device),
+    }
+
+
+def _write_json(path: str | Path, payload, *, indent: int = 2) -> None:
+    output_path = Path(path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(payload, indent=indent), encoding="utf-8")
+
+
+def _save_history(history: list[dict], history_path: str) -> None:
+    _write_json(history_path, history, indent=4)
+
+
+def _save_status(payload: dict, status_path: str | None) -> None:
+    if not status_path:
+        return
+    _write_json(status_path, payload, indent=2)
+
+
+def _save_checkpoint(
+    model_state_dict,
+    config: TrainConfig,
+    history: list[dict],
+    checkpoint_path: str,
+    best_test_acc: float | None = None,
+    best_model_state_dict=None,
+) -> None:
+    output_path = Path(checkpoint_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model_state_dict": model_state_dict,
+        "dataset": config.dataset,
+        "mode": config.mode,
+        "history": history,
+        "config": asdict(config),
+        "best_test_acc": best_test_acc,
+        "best_model_state_dict": best_model_state_dict,
+    }
+    torch.save(payload, output_path)
+
+
+def _copy_checkpoint(source: str | Path, target: str | Path) -> str:
+    target_path = Path(target)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target_path)
+    return str(target_path)
+
+
+def _refresh_latest_checkpoint(checkpoint_path: str, config: TrainConfig) -> str:
+    source = Path(checkpoint_path)
+    latest_path, _ = alias_checkpoint_paths(config, checkpoint_path)
+    return _copy_checkpoint(source, latest_path)
+
+
+def run_training(config: TrainConfig) -> dict:
+    config.dataset = config.dataset.lower()
+    config.model_variant = resolve_model_variant(config.dataset, config.model_variant)
+    _set_random_seed(config.seed)
+    device = get_device()
+    lr_info = learning_rate_details(config.dataset, config.mode, config.lr, batch_size=config.batch_size)
+    learning_rate = lr_info["final_lr"]
+    history_path = config.history_path or default_history_path(config)
+    checkpoint_path = config.checkpoint_path or default_checkpoint_path(config)
+    train_loader, test_loader = build_dataloaders(
+        dataset_name=config.dataset,
+        batch_size=config.batch_size,
+        data_dir=config.data_dir,
+        num_workers=config.num_workers,
+        drop_last_train=config.drop_last_train,
+    )
+    model = build_model(
+        config.dataset,
+        device,
+        stem_dropout=config.stem_dropout,
+        head_dropout=config.head_dropout,
+        model_variant=config.model_variant,
+    )
+    criterion = build_criterion(label_smoothing=config.label_smoothing)
+    adam_optimizer, ising_optimizer = build_optimizers(
+        model=model,
+        mode=config.mode,
+        lr=learning_rate,
+        ising_sweeps=config.ising_sweeps,
+        ising_beta_init=config.ising_beta_init,
+        ising_beta_final=config.ising_beta_final,
+        ising_beta_sweep_schedule=config.ising_beta_sweep_schedule,
+        ising_update_prob=config.ising_update_prob,
+        ising_update_mode=config.ising_update_mode,
+        ising_eta=config.ising_eta,
+        ising_gamma=config.ising_gamma,
+        ising_target_domain=config.ising_target_domain,
+        ising_force_scale_mode=config.ising_force_scale_mode,
+        ising_force_bound_coeff=config.ising_force_bound_coeff,
+        ising_force_target_bound=config.ising_force_target_bound,
+        ising_diagnostics=config.ising_diagnostics,
+        ising_diagnostics_interval=config.ising_diagnostics_interval,
+        ising_int_mac_diagnostics=config.ising_int_mac_diagnostics,
+        ising_int_mac_diagnostics_interval=config.ising_int_mac_diagnostics_interval,
+        ising_int_mac_force_multiplier=config.ising_int_mac_force_multiplier,
+        ising_int_mac_beta_multiplier=config.ising_int_mac_beta_multiplier,
+        ising_coupling_quant_method=config.ising_coupling_quant_method,
+        ising_coupling_quant_bits=config.ising_coupling_quant_bits,
+        ising_coupling_quant_target=config.ising_coupling_quant_target,
+        compute_profile_scale_mode=config.compute_profile_scale_mode,
+        weight_decay=config.weight_decay,
+    )
+    forward_model, compile_active = _compile_model_if_requested(model, config)
+    compute_profiler = _ComputeProfiler(
+        model,
+        mode=config.mode,
+        scale_mode=config.compute_profile_scale_mode,
+        interval=config.compute_profile_interval,
+    ) if config.compute_profile else None
+    ising_compile_hooks_verified = config.mode != "ising" or not compile_active
+    scheduler = lr_scheduler.CosineAnnealingLR(adam_optimizer, T_max=config.epochs)
+    initial_learning_rate = learning_rate
+    initial_ising_eta = config.ising_eta
+    ema_model = _build_ema_model(model, config.ema_decay)
+    ema_update_step = 0
+    history: list[dict] = []
+    best_test_acc = float("-inf")
+    best_model_state_dict = deepcopy(model.state_dict())
+    start_epoch = 0
+
+    if config.resume_from:
+        resume_checkpoint = torch.load(config.resume_from, map_location=device)
+        model.load_state_dict(resume_checkpoint["model_state_dict"])
+        if config.mode == "ising":
+            configure_binary_layers_for_ising(
+                model,
+                enabled=True,
+                scale_grad=config.compute_profile_scale_mode != "frozen_scale_control",
+            )
+        history = list(resume_checkpoint.get("history", []))
+        best_test_acc = resume_checkpoint.get("best_test_acc", float("-inf"))
+        if best_test_acc == float("-inf") and history:
+            best_test_acc = max(entry["test_acc"] for entry in history)
+        start_epoch = len(history)
+        best_model_state_dict = deepcopy(
+            resume_checkpoint.get("best_model_state_dict") or model.state_dict()
+        )
+        if ema_model is not None:
+            ema_model.load_state_dict(deepcopy(model.state_dict()))
+        _log(f"Resuming from checkpoint: {config.resume_from}")
+        _log(f"Resumed epochs: {start_epoch}")
+
+    _log(f"=== Starting Training in {config.mode.upper()} Mode ===")
+    _log(f"Using device: {device}")
+    _log(
+        f"Dataset: {config.dataset} | Model: {config.model_variant} | "
+        f"Batch Size: {config.batch_size} | LR: {learning_rate} | "
+        f"drop_last_train={config.drop_last_train} | train_batches={len(train_loader)}"
+    )
+    _log(
+        "Regularization: "
+        f"weight_decay={config.weight_decay} "
+        f"stem_dropout={config.stem_dropout} "
+        f"head_dropout={config.head_dropout} "
+        f"label_smoothing={config.label_smoothing} "
+        f"ema_decay={config.ema_decay} "
+        f"seed={config.seed}"
+    )
+    _log(
+        "Compile: "
+        f"requested={config.compile_model} "
+        f"active={compile_active} "
+        f"backend={config.compile_backend} "
+        f"mode={config.compile_mode} "
+        f"fullgraph={config.compile_fullgraph} "
+        f"dynamic={_effective_compile_dynamic(config) if config.compile_model else None} "
+        f"requested_dynamic={config.compile_dynamic}"
+    )
+    if config.mode == "ising":
+        _log(
+            "Ising solver: "
+            "type=pbit "
+            f"sweeps={config.ising_sweeps} "
+            f"beta={config.ising_beta_init}->{config.ising_beta_final} "
+            f"beta_sweep_schedule={config.ising_beta_sweep_schedule} "
+            f"beta_init_schedule={config.ising_beta_init_schedule} "
+            f"beta_init_end={config.ising_beta_init_end} "
+            f"update_prob={config.ising_update_prob} "
+            f"update_mode={config.ising_update_mode} "
+            f"step_interval={config.ising_step_interval} "
+            f"eta_initial={config.ising_eta} "
+            f"eta_schedule={config.ising_eta_schedule} "
+            f"gamma_ignored={config.ising_gamma} "
+            f"ising_update_frequency={'every_batch' if not config.ising_step_interval or config.ising_step_interval <= 1 else 'interval'} "
+            f"target_domain={config.ising_target_domain} "
+            f"force_scale_mode={config.ising_force_scale_mode} "
+            "force_scale_formula=1/fan_in "
+            f"ignored_force_bound_coeff={config.ising_force_bound_coeff} "
+            f"ignored_force_target_bound={config.ising_force_target_bound} "
+            f"diagnostics={config.ising_diagnostics} "
+            f"diagnostics_interval={config.ising_diagnostics_interval} "
+            f"int_mac_diagnostics={config.ising_int_mac_diagnostics} "
+            f"int_mac_diagnostics_interval={config.ising_int_mac_diagnostics_interval} "
+            f"int_mac_force_multiplier={config.ising_int_mac_force_multiplier} "
+            f"int_mac_beta_multiplier={config.ising_int_mac_beta_multiplier} "
+            f"coupling_quant={config.ising_coupling_quant_method}/"
+            f"{config.ising_coupling_quant_bits}bit/"
+            f"{config.ising_coupling_quant_target} "
+            f"compute_profile={config.compute_profile} "
+            f"compute_profile_scale_mode={config.compute_profile_scale_mode}"
+        )
+    if lr_info["source"] == "explicit":
+        _log(
+            "LR source: explicit override "
+            f"(dataset base={lr_info['base_lr']:.6f}, batch_scale={lr_info['batch_scale']:.4f}, final={lr_info['final_lr']:.6f})"
+        )
+    else:
+        _log(
+            "LR source: adaptive default "
+            f"(dataset base={lr_info['base_lr']:.6f}, batch_scale={lr_info['batch_scale']:.4f}, final={lr_info['final_lr']:.6f})"
+        )
+    _save_status(
+        {
+            "stage": "running",
+            "experiment_name": config.experiment_name,
+            "mode": config.mode,
+            "dataset": config.dataset,
+            "model_variant": config.model_variant,
+            "batch_size": config.batch_size,
+            "drop_last_train": config.drop_last_train,
+            "train_batches_per_epoch": len(train_loader),
+            "ising_step_interval": config.ising_step_interval if config.mode == "ising" else None,
+            "seed": config.seed,
+            "epochs": config.epochs,
+            "current_epoch": start_epoch,
+            "best_test_acc_so_far": None if best_test_acc == float("-inf") else best_test_acc,
+            "history_path": history_path,
+            "checkpoint_path": checkpoint_path,
+            "compile_requested": config.compile_model,
+            "compile_active": compile_active,
+            "compile_dynamic_effective": _effective_compile_dynamic(config) if config.compile_model else None,
+        },
+        config.status_path,
+    )
+
+    for epoch in range(start_epoch, start_epoch + config.epochs):
+        epoch_start = time.perf_counter()
+        relative_epoch = epoch - start_epoch
+        current_ising_beta_init = _update_ising_beta_schedule(ising_optimizer, config, relative_epoch)
+        if ising_optimizer is not None and hasattr(ising_optimizer, "reset_diagnostics"):
+            ising_optimizer.reset_diagnostics()
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        model.train()
+        if forward_model is not model and hasattr(forward_model, "train"):
+            forward_model.train()
+        total_loss = 0.0
+        correct = 0
+        total = 0
+        processed_batches = 0
+        ising_step_count = 0
+        ising_step_total_sec = 0.0
+        forward_total_sec = 0.0
+        backward_total_sec = 0.0
+        adam_step_total_sec = 0.0
+        if compute_profiler is not None:
+            compute_profiler.begin_epoch()
+        current_lr = adam_optimizer.param_groups[0]["lr"]
+        current_ising_eta = ising_optimizer.eta if ising_optimizer is not None else None
+        progress = tqdm(
+            train_loader,
+            desc=f"Epoch {epoch + 1}/{start_epoch + config.epochs} [Train]",
+            **_progress_kwargs(leave=False),
+        )
+
+        for batch_index, (data, target) in enumerate(progress):
+            if config.max_train_batches_per_epoch is not None and batch_index >= config.max_train_batches_per_epoch:
+                break
+            data = data.to(device)
+            target = target.to(device)
+            adam_optimizer.zero_grad()
+
+            if compute_profiler is not None:
+                compute_profiler.begin_batch(batch_index)
+            _sync_if_cuda(device)
+            forward_start = time.perf_counter()
+            output = forward_model(data)
+            loss = criterion(output, target)
+            _sync_if_cuda(device)
+            forward_total_sec += time.perf_counter() - forward_start
+
+            _sync_if_cuda(device)
+            backward_start = time.perf_counter()
+            loss.backward()
+            _sync_if_cuda(device)
+            backward_total_sec += time.perf_counter() - backward_start
+            if compute_profiler is not None:
+                compute_profiler.end_batch()
+
+            if compile_active and config.mode == "ising" and not ising_compile_hooks_verified:
+                if _ising_hooks_have_backward_data(ising_optimizer):
+                    ising_compile_hooks_verified = True
+                else:
+                    raise RuntimeError(
+                        "torch.compile did not trigger Ising QUBO hooks; "
+                        "strict compile mode forbids eager fallback."
+                    )
+
+            predictions = output.argmax(dim=1, keepdim=True)
+            correct += predictions.eq(target.view_as(predictions)).sum().item()
+            total += target.size(0)
+
+            _sync_if_cuda(device)
+            adam_step_start = time.perf_counter()
+            adam_optimizer.step()
+            _sync_if_cuda(device)
+            adam_step_total_sec += time.perf_counter() - adam_step_start
+            should_step_ising = (
+                ising_optimizer is not None
+                and (
+                    config.ising_step_interval is None
+                    or config.ising_step_interval <= 1
+                    or batch_index % int(config.ising_step_interval) == 0
+                )
+            )
+            if should_step_ising:
+                _sync_if_cuda(device)
+                ising_step_start = time.perf_counter()
+                ising_optimizer.step()
+                _sync_if_cuda(device)
+                ising_step_total_sec += time.perf_counter() - ising_step_start
+                ising_step_count += 1
+            ema_update_step += 1
+            _update_ema_model(ema_model, model, _compute_ema_decay(config.ema_decay, ema_update_step))
+
+            total_loss += loss.item()
+            processed_batches += 1
+            progress.set_postfix(
+                LR=f"{current_lr:.5f}",
+                Loss=f"{total_loss / max(processed_batches, 1):.4f}",
+                Acc=f"{100.0 * correct / total:.2f}%",
+            )
+
+        scheduler.step()
+        _update_ising_eta(
+            ising_optimizer,
+            config.ising_eta_schedule,
+            initial_ising_eta,
+            initial_learning_rate,
+            adam_optimizer.param_groups[0]["lr"],
+        )
+
+        avg_loss = total_loss / max(processed_batches, 1)
+        raw_test_acc = evaluate_model(forward_model, test_loader, device, max_batches=config.max_test_batches)
+        ema_test_acc = (
+            evaluate_model(ema_model, test_loader, device, max_batches=config.max_test_batches)
+            if ema_model is not None
+            else None
+        )
+        current_ising_diagnostics = (
+            ising_optimizer.flush_diagnostics()
+            if ising_optimizer is not None and hasattr(ising_optimizer, "flush_diagnostics")
+            else None
+        )
+        current_ising_int_mac_diagnostics = (
+            ising_optimizer.flush_int_mac_diagnostics()
+            if ising_optimizer is not None and hasattr(ising_optimizer, "flush_int_mac_diagnostics")
+            else None
+        )
+        current_ising_quantization_stats = (
+            ising_optimizer.flush_quantization_stats()
+            if ising_optimizer is not None and hasattr(ising_optimizer, "flush_quantization_stats")
+            else None
+        )
+        current_ising_compute_stats = (
+            ising_optimizer.flush_compute_stats()
+            if ising_optimizer is not None and hasattr(ising_optimizer, "flush_compute_stats")
+            else None
+        )
+        compute_profile_summary = compute_profiler.summary() if compute_profiler is not None else None
+        _log(
+            f"Epoch {epoch + 1}/{start_epoch + config.epochs} - "
+            f"Train Loss: {avg_loss:.4f} - Raw Test Accuracy: {raw_test_acc:.2f}%"
+            + (f" - EMA Test Accuracy: {ema_test_acc:.2f}%" if ema_test_acc is not None else "")
+        )
+
+        history.append(_epoch_history(
+            epoch=epoch + 1,
+            avg_loss=avg_loss,
+            raw_test_acc=raw_test_acc,
+            ema_test_acc=ema_test_acc,
+            best_test_acc=best_test_acc,
+            current_lr=current_lr,
+            current_ising_eta=current_ising_eta,
+            current_ising_beta_init=current_ising_beta_init,
+            current_ising_layer_force_scales=(
+                dict(ising_optimizer.layer_force_scales) if ising_optimizer is not None else None
+            ),
+            current_ising_diagnostics=current_ising_diagnostics,
+            current_ising_int_mac_diagnostics=current_ising_int_mac_diagnostics,
+            current_ising_quantization_stats=current_ising_quantization_stats,
+            current_ising_compute_stats=current_ising_compute_stats,
+            compute_profile_summary=compute_profile_summary,
+            config=config,
+            compile_active=compile_active,
+            train_batches_per_epoch=len(train_loader),
+            measured_train_batches=processed_batches,
+            epoch_duration_sec=time.perf_counter() - epoch_start,
+            forward_total_sec=forward_total_sec,
+            backward_total_sec=backward_total_sec,
+            adam_step_total_sec=adam_step_total_sec,
+            ising_step_count=ising_step_count,
+            ising_step_total_sec=ising_step_total_sec,
+            device=device,
+        ))
+
+        if raw_test_acc > best_test_acc:
+            best_test_acc = raw_test_acc
+            best_model_state_dict = deepcopy(model.state_dict())
+            history[-1]["best_test_acc_so_far"] = best_test_acc
+
+        _save_status(
+            {
+                "stage": "running",
+                "experiment_name": config.experiment_name,
+                "mode": config.mode,
+                "dataset": config.dataset,
+                "model_variant": config.model_variant,
+                "batch_size": config.batch_size,
+                "drop_last_train": config.drop_last_train,
+                "train_batches_per_epoch": len(train_loader),
+                "seed": config.seed,
+                "epochs": config.epochs,
+                "current_epoch": epoch + 1,
+                "latest_epoch": history[-1],
+                "best_test_acc_so_far": best_test_acc,
+                "history_path": history_path,
+                "checkpoint_path": checkpoint_path,
+                "compile_requested": config.compile_model,
+                "compile_active": compile_active,
+                "compile_dynamic_effective": _effective_compile_dynamic(config) if config.compile_model else None,
+            },
+            config.status_path,
+        )
+
+    _save_history(history, history_path)
+    _log(f"History saved to {history_path}")
+
+    _save_checkpoint(
+        model.state_dict(),
+        config,
+        history,
+        checkpoint_path,
+        best_test_acc=best_test_acc,
+        best_model_state_dict=best_model_state_dict,
+    )
+    _log(f"Checkpoint saved to {checkpoint_path}")
+    latest_checkpoint_path = _refresh_latest_checkpoint(checkpoint_path, config)
+    _, best_checkpoint_path = alias_checkpoint_paths(config, checkpoint_path)
+    _save_checkpoint(
+        best_model_state_dict,
+        config,
+        history,
+        best_checkpoint_path,
+        best_test_acc=best_test_acc,
+        best_model_state_dict=best_model_state_dict,
+    )
+    _log(f"Latest checkpoint updated at {latest_checkpoint_path}")
+    _log(f"Best checkpoint updated at {best_checkpoint_path}")
+    _save_status(
+        {
+            "stage": "completed",
+            "experiment_name": config.experiment_name,
+            "mode": config.mode,
+            "dataset": config.dataset,
+            "model_variant": config.model_variant,
+            "batch_size": config.batch_size,
+            "drop_last_train": config.drop_last_train,
+            "train_batches_per_epoch": len(train_loader),
+            "ising_step_interval": config.ising_step_interval if config.mode == "ising" else None,
+            "seed": config.seed,
+            "epochs": config.epochs,
+            "current_epoch": start_epoch + config.epochs,
+            "final_test_acc": history[-1]["test_acc"] if history else None,
+            "best_test_acc_so_far": best_test_acc if history else None,
+            "history_path": history_path,
+            "checkpoint_path": checkpoint_path,
+            "latest_checkpoint_path": latest_checkpoint_path,
+            "best_checkpoint_path": best_checkpoint_path,
+            "compile_requested": config.compile_model,
+            "compile_active": compile_active,
+            "compile_dynamic_effective": _effective_compile_dynamic(config) if config.compile_model else None,
+        },
+        config.status_path,
+    )
+    if compute_profiler is not None:
+        compute_profiler.close()
+
+    return {
+        "history": history,
+        "final_test_acc": history[-1]["test_acc"] if history else None,
+        "best_test_acc": best_test_acc if history else None,
+        "device": str(device),
+        "history_path": history_path,
+        "checkpoint_path": checkpoint_path,
+        "latest_checkpoint_path": latest_checkpoint_path,
+        "best_checkpoint_path": best_checkpoint_path,
+        "compile_active": compile_active,
+        "compile_dynamic_effective": _effective_compile_dynamic(config) if config.compile_model else None,
+    }
+
+
+def run_evaluation(config: TestConfig) -> dict:
+    device = get_device()
+    checkpoint = torch.load(config.checkpoint_path, map_location=device)
+    dataset = config.dataset or checkpoint["dataset"]
+    checkpoint_config = checkpoint.get("config") or {}
+    model_variant = resolve_model_variant(
+        dataset,
+        config.model_variant or checkpoint_config.get("model_variant", "mnist_tiny_cnn"),
+    )
+    test_loader = build_test_loader(
+        dataset_name=dataset,
+        batch_size=config.batch_size,
+        data_dir=config.data_dir,
+        num_workers=config.num_workers,
+    )
+    model = build_model(dataset, device, model_variant=model_variant)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    if checkpoint.get("mode") == "ising":
+        configure_binary_layers_for_ising(model, enabled=True)
+    forward_model, compile_active = _compile_model_if_requested(model, config)
+    test_acc = evaluate_model(forward_model, test_loader, device)
+    _log(f"Checkpoint: {config.checkpoint_path}")
+    _log(f"Dataset: {dataset}")
+    _log(f"Model: {model_variant}")
+    _log(f"Compile active: {compile_active}")
+    _log(f"Accuracy: {test_acc:.2f}%")
+    return {
+        "checkpoint_path": config.checkpoint_path,
+        "dataset": dataset,
+        "model_variant": model_variant,
+        "accuracy": test_acc,
+        "device": str(device),
+        "compile_active": compile_active,
+    }
