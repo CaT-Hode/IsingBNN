@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 
 from models.bnn import BinaryConv2d, BinaryLinear
-from solver.quantization import quantize_couplings, quantize_couplings_with_int_metadata
+from solver.quantization import augment_couplings, quantize_augmented_couplings
 
 
 def _dynamo_disable(function):
@@ -28,11 +28,10 @@ class DynamicTargetQUBOOptimizer:
         model,
         ising_solver,
         eta=0.1,
-        gamma=None,
-        target_domain="binary_unscaled",
+        gamma=0.0,
+        target_ema_decay=0.99,
+        stage_wise=True,
         force_scale_mode="theoretical_bound",
-        force_bound_coeff=None,
-        force_target_bound=None,
         diagnostics=False,
         diagnostics_interval=1,
         int_mac_diagnostics=False,
@@ -41,17 +40,19 @@ class DynamicTargetQUBOOptimizer:
         int_mac_beta_multiplier=1.0,
         coupling_quant_method="none",
         coupling_quant_bits=8,
-        coupling_quant_target="both",
     ):
         self.model = model
         self.ising_solver = ising_solver
         self.eta = eta
-        self.ignored_gamma = gamma
-        self.target_domain = target_domain
+        self.gamma = float(0.0 if gamma is None else gamma)
+        if self.gamma < 0.0:
+            raise ValueError("gamma must be non-negative")
+        self.target_ema_decay = float(target_ema_decay)
+        if not 0.0 <= self.target_ema_decay < 1.0:
+            raise ValueError("target_ema_decay must be in [0, 1)")
+        self._target_second_moment = {}
+        self.stage_wise = bool(stage_wise)
         self.force_scale_mode = force_scale_mode
-        self.force_bound_coeff = force_bound_coeff
-        self.force_target_bound = force_target_bound
-        self.ignored_force_scale_multiplier = force_bound_coeff is not None or force_target_bound is not None
         self.diagnostics = diagnostics
         self.diagnostics_interval = max(1, int(diagnostics_interval))
         self.int_mac_diagnostics = int_mac_diagnostics
@@ -60,7 +61,6 @@ class DynamicTargetQUBOOptimizer:
         self.int_mac_beta_multiplier = float(int_mac_beta_multiplier)
         self.coupling_quant_method = coupling_quant_method
         self.coupling_quant_bits = coupling_quant_bits
-        self.coupling_quant_target = coupling_quant_target
         self._diagnostic_step_index = 0
         self._int_mac_step_index = 0
         self._diagnostic_epoch = {}
@@ -69,6 +69,12 @@ class DynamicTargetQUBOOptimizer:
         self._compute_epoch = {}
         self.record = {}
         self.layer_force_scales = {}
+        self.layer_effective_gammas = {}
+        self._layer_stages = self._build_layer_stages()
+        ordered_stages = tuple(dict.fromkeys(self._layer_stages.values()))
+        self.stage_names = ordered_stages if self.stage_wise else ("all",)
+        self._stage_index = 0
+        self.stage_update_counts = {stage: 0 for stage in self.stage_names}
         
         self._register_hooks()
 
@@ -82,16 +88,49 @@ class DynamicTargetQUBOOptimizer:
             if isinstance(module, (BinaryConv2d, BinaryLinear)):
                 yield name, module
 
+    def _build_layer_stages(self):
+        stages = {}
+        for name, _module in self._iter_binary_modules():
+            stages[name] = name.split(".", 1)[0]
+        return stages
+
+    @property
+    def active_stage(self):
+        return self.stage_names[self._stage_index]
+
+    def _is_active_layer(self, name):
+        return not self.stage_wise or self._layer_stages.get(name) == self.active_stage
+
+    def state_summary(self):
+        target_rms = {}
+        for layer_name, second_moment in self._target_second_moment.items():
+            rms = torch.sqrt(second_moment.detach() + 1e-8)
+            target_rms[layer_name] = {
+                "mean": float(rms.mean().item()),
+                "min": float(rms.min().item()),
+                "max": float(rms.max().item()),
+            }
+        return {
+            "active_stage": self.active_stage,
+            "stage_names": list(self.stage_names),
+            "stage_update_counts": dict(self.stage_update_counts),
+            "effective_gamma": dict(self.layer_effective_gammas),
+            "target_rms": target_rms,
+        }
+
     def _get_forward_hook(self, name):
         def hook(module, input, output):
+            if not self._is_active_layer(name):
+                return
             if name not in self.record:
                 self.record[name] = {}
             self.record[name]['X'] = input[0].detach()
-            self.record[name]['Z'] = output.detach()
         return _dynamo_disable(hook)
 
     def _get_backward_hook(self, name):
         def hook(module, grad_input, grad_output):
+            if not self._is_active_layer(name):
+                return
             self.record[name]['dZ'] = grad_output[0].detach()
         return _dynamo_disable(hook)
 
@@ -282,12 +321,12 @@ class DynamicTargetQUBOOptimizer:
             for key, value in accumulator.items():
                 if key == "count":
                     continue
-                if key in {"method", "bits", "target"} or key.endswith("_fp8_dtype"):
+                if key in {"method", "bits", "source"} or key.endswith("_fp8_dtype"):
                     layer_payload[key] = value
                 elif key == "quantized_element_ops":
                     layer_payload[key] = value
                     layer_payload[f"{key}_per_batch"] = value / count
-                elif key.endswith("_max"):
+                elif key.endswith("_max") or key in {"max_abs_error", "scale_max"}:
                     layer_payload[key] = value
                 elif isinstance(value, (int, float)):
                     layer_payload[key] = value / count
@@ -392,10 +431,18 @@ class DynamicTargetQUBOOptimizer:
         accumulator["count"] += 1
         accumulator["method"] = quant_stats.get("method")
         accumulator["bits"] = quant_stats.get("bits")
-        accumulator["target"] = quant_stats.get("target")
+        accumulator["source"] = quant_stats.get("source")
         accumulator["quantized_element_ops"] = accumulator.get("quantized_element_ops", 0.0) + float(
             quant_stats.get("quantized_element_ops") or 0.0
         )
+        for key in ["mse", "relative_mse", "zero_rate", "saturation_rate", "scale_mean", "scale_min"]:
+            if key in quant_stats and quant_stats[key] is not None:
+                accumulator[key] = accumulator.get(key, 0.0) + float(quant_stats[key])
+        for key in ["max_abs_error", "scale_max"]:
+            if key in quant_stats and quant_stats[key] is not None:
+                accumulator[key] = max(accumulator.get(key, 0.0), float(quant_stats[key]))
+        if "fp8_dtype" in quant_stats:
+            accumulator["fp8_dtype"] = quant_stats["fp8_dtype"]
         for side in ["J", "H"]:
             side_stats = quant_stats.get(side, {})
             for key in ["mse", "relative_mse", "zero_rate", "saturation_rate", "scale_mean", "scale_min"]:
@@ -454,7 +501,10 @@ class DynamicTargetQUBOOptimizer:
         """
         collect_diagnostics = self._should_collect_diagnostics()
         collect_int_mac_diagnostics = self._should_collect_int_mac_diagnostics()
+        updated = False
         for name, module in self._iter_binary_modules():
+            if not self._is_active_layer(name):
+                continue
             rec = self._layer_record(name)
             if rec is None:
                 continue
@@ -462,7 +512,7 @@ class DynamicTargetQUBOOptimizer:
             X = rec["X"]
             dZ = rec["dZ"]
             W_old = module.weight.detach()
-            Z_tilde = self._binary_target(module, X, dZ, W_old)
+            Z_tilde = self._binary_target(name, module, X, dZ, W_old)
             new_W = self._solve_binary_batched(
                 module,
                 X,
@@ -475,8 +525,12 @@ class DynamicTargetQUBOOptimizer:
 
             with torch.no_grad():
                 module.weight.data.copy_(new_W)
+            updated = True
 
         self.record.clear()
+        if updated:
+            self.stage_update_counts[self.active_stage] += 1
+            self._stage_index = (self._stage_index + 1) % len(self.stage_names)
         self._diagnostic_step_index += 1
         self._int_mac_step_index += 1
 
@@ -492,10 +546,7 @@ class DynamicTargetQUBOOptimizer:
         weight_bin[weight_bin == 0] = 1.0
         return weight_bin
 
-    def _binary_target(self, module, X, dZ, W_old):
-        if self.target_domain != "binary_unscaled":
-            raise ValueError(f"Unsupported ising target domain: {self.target_domain}")
-
+    def _binary_target(self, layer_name, module, X, dZ, W_old):
         W_old_bin = self._sign_no_zero(W_old)
         if isinstance(module, BinaryLinear):
             scale = module.scale.detach().abs().view(1, -1).clamp_min(1e-8)
@@ -516,8 +567,25 @@ class DynamicTargetQUBOOptimizer:
         else:
             raise TypeError(f"Unsupported module type for binary target: {type(module)!r}")
 
-        grad_binary_norm = grad_binary / (grad_binary.std() + 1e-8)
+        grad_binary_norm = grad_binary / self._update_target_rms(layer_name, module, grad_binary)
         return Z_binary - self.eta * grad_binary_norm
+
+    def _update_target_rms(self, layer_name, module, grad_binary):
+        if isinstance(module, BinaryLinear):
+            reduce_dims = (0,)
+        elif isinstance(module, BinaryConv2d):
+            reduce_dims = (0, 2, 3)
+        else:
+            raise TypeError(f"Unsupported module type for target RMS: {type(module)!r}")
+
+        second_moment = grad_binary.detach().float().square().mean(dim=reduce_dims, keepdim=True)
+        previous = self._target_second_moment.get(layer_name)
+        if previous is None or previous.shape != second_moment.shape or previous.device != second_moment.device:
+            updated = second_moment
+        else:
+            updated = previous.mul(self.target_ema_decay).add(second_moment, alpha=1.0 - self.target_ema_decay)
+        self._target_second_moment[layer_name] = updated
+        return torch.sqrt(updated + 1e-8).to(dtype=grad_binary.dtype)
 
     @staticmethod
     def _fan_in(module) -> int:
@@ -534,7 +602,6 @@ class DynamicTargetQUBOOptimizer:
             "fan_in": self._fan_in(module),
             "force_scale": float(force_scale),
             "force_scale_mode": self.force_scale_mode,
-            "ignored_force_scale_multiplier": self.ignored_force_scale_multiplier,
         }
         if force_rms is not None:
             payload["force_rms"] = float(force_rms)
@@ -568,10 +635,45 @@ class DynamicTargetQUBOOptimizer:
         XtZ = (X_mat.t() @ Z_mat) / X_mat.shape[0]
         return -2.0 * XtZ.t()
 
+    @staticmethod
+    def _conv_normal_equations(X, Z, module, max_patch_rows=65536):
+        output_positions = Z.shape[-2] * Z.shape[-1]
+        batch_chunk = max(1, int(max_patch_rows) // max(output_positions, 1))
+        fan_in = module.weight.shape[1] * module.weight.shape[2] * module.weight.shape[3]
+        output_channels = module.weight.shape[0]
+        gram_sum = X.new_zeros((fan_in, fan_in))
+        cross_sum = X.new_zeros((fan_in, output_channels))
+        row_count = 0
+
+        for start in range(0, X.shape[0], batch_chunk):
+            stop = min(start + batch_chunk, X.shape[0])
+            patches = F.unfold(
+                X[start:stop],
+                kernel_size=module.kernel_size,
+                dilation=module.dilation,
+                padding=module.padding,
+                stride=module.stride,
+            )
+            X_chunk = patches.transpose(1, 2).reshape(-1, fan_in)
+            Z_chunk = Z[start:stop].permute(0, 2, 3, 1).reshape(-1, output_channels)
+            gram_sum.add_(X_chunk.t() @ X_chunk)
+            cross_sum.add_(X_chunk.t() @ Z_chunk)
+            row_count += X_chunk.shape[0]
+
+        if row_count == 0:
+            raise ValueError("cannot build convolutional QUBO from an empty batch")
+        return gram_sum / row_count, -2.0 * (cross_sum / row_count).t()
+
+    def _apply_hamming_field(self, H, W_old_bin):
+        if self.gamma == 0.0:
+            return H, 0.0
+        h_rms = torch.sqrt(torch.mean(H.detach() * H.detach()) + 1e-12)
+        effective_gamma = self.gamma * h_rms
+        return H - effective_gamma * W_old_bin, float(effective_gamma.item())
+
     def _solve_ising_tensor(
         self,
-        J,
-        H,
+        J_aug,
         init_states,
         dev,
         *,
@@ -589,43 +691,34 @@ class DynamicTargetQUBOOptimizer:
         if int_mac_diagnostics:
             kwargs["int_mac_diagnostics"] = True
             kwargs["int_mac_meta"] = int_mac_meta
-        result = self.ising_solver.solve_batch(J, H, **kwargs)
+        result = self.ising_solver.solve_batch(J_aug, **kwargs)
         self._record_diagnostics(layer_name, getattr(self.ising_solver, "last_diagnostics", None))
         self._record_int_mac_diagnostics(layer_name, getattr(self.ising_solver, "last_int_mac_diagnostics", None))
-        return torch.as_tensor(result, dtype=torch.float32, device=dev)
+        return result.to(dtype=torch.float32, device=dev)
 
     def _quantize_couplings(self, J, H, layer_name, *, int_mac_diagnostics=False):
-        if int_mac_diagnostics:
-            J_q, H_q, stats, int_meta = quantize_couplings_with_int_metadata(
-                J,
-                H,
-                method=self.coupling_quant_method,
-                bits=self.coupling_quant_bits,
-                target=self.coupling_quant_target,
-            )
-        else:
-            J_q, H_q, stats = quantize_couplings(
-                J,
-                H,
-                method=self.coupling_quant_method,
-                bits=self.coupling_quant_bits,
-                target=self.coupling_quant_target,
-            )
-            int_meta = None
-        if int_meta is not None:
-            int_meta = dict(int_meta)
-            int_meta["force_multiplier"] = self.int_mac_force_multiplier
-            int_meta["beta_effective_multiplier"] = self.int_mac_beta_multiplier
-        self._record_quantization(layer_name, stats)
-        return J_q, H_q, int_meta
-
-    @staticmethod
-    def _continuous_binary_stats(W_old, dims):
-        mean = W_old.mean(dim=dims, keepdim=True)
-        alpha = (W_old - mean).abs().mean(dim=dims, keepdim=True) + 1e-8
-        alpha_flat = alpha.reshape(W_old.shape[0], 1)
-        W_prox = (W_old - mean).reshape(W_old.shape[0], -1) / alpha_flat
-        return mean, alpha, alpha_flat, W_prox
+        result = quantize_augmented_couplings(
+            augment_couplings(J, H),
+            method=self.coupling_quant_method,
+            bits=self.coupling_quant_bits,
+        )
+        int_meta = None
+        if int_mac_diagnostics and result.code is not None and result.scale is not None:
+            int_meta = {
+                "method": self.coupling_quant_method,
+                "bits": self.coupling_quant_bits,
+                "source": "augmented_fixed_spin",
+                "encoding": "affine" if result.zero_point is not None else "symmetric",
+                "scale": result.scale.detach(),
+                "zero_point": None if result.zero_point is None else result.zero_point.detach(),
+                "qmin": result.qmin,
+                "qmax": result.qmax,
+                "J_aug_code": result.code.detach(),
+                "force_multiplier": self.int_mac_force_multiplier,
+                "beta_effective_multiplier": self.int_mac_beta_multiplier,
+            }
+        self._record_quantization(layer_name, result.stats)
+        return result.value, int_meta
 
     def _solve_direct_binary_problem(
         self,
@@ -640,20 +733,54 @@ class DynamicTargetQUBOOptimizer:
         int_mac_diagnostics=False,
     ):
         J = self._gram_matrix(X_mat)
-        W_old_bin = self._sign_no_zero(W_old_flat)
         H = self._qubo_bias(X_mat, Z_mat)
-        J, H, int_meta = self._quantize_couplings(J, H, layer_name, int_mac_diagnostics=int_mac_diagnostics)
-        initial_force = -2.0 * (W_old_bin @ J.t()) - H
+        return self._solve_direct_binary_couplings(
+            J,
+            H,
+            W_old_flat,
+            module,
+            dev,
+            output_shape,
+            sample_count=X_mat.shape[0],
+            layer_name=layer_name,
+            diagnostics=diagnostics,
+            int_mac_diagnostics=int_mac_diagnostics,
+        )
+
+    def _solve_direct_binary_couplings(
+        self,
+        J,
+        H,
+        W_old_flat,
+        module,
+        dev,
+        output_shape,
+        *,
+        sample_count,
+        layer_name=None,
+        diagnostics=False,
+        int_mac_diagnostics=False,
+    ):
+        W_old_bin = self._sign_no_zero(W_old_flat)
+        H, effective_gamma = self._apply_hamming_field(H, W_old_bin)
+        if layer_name is not None:
+            self.layer_effective_gammas[layer_name] = effective_gamma
+        J_aug, int_meta = self._quantize_couplings(J, H, layer_name, int_mac_diagnostics=int_mac_diagnostics)
+        fixed_spin = torch.ones(W_old_bin.shape[0], 1, dtype=W_old_bin.dtype, device=W_old_bin.device)
+        initial_state_aug = torch.cat([W_old_bin, fixed_spin], dim=1)
+        initial_force = -2.0 * torch.bmm(
+            initial_state_aug.unsqueeze(1),
+            J_aug.transpose(1, 2),
+        ).squeeze(1)[:, :-1]
         self._record_compute_proxy(
             layer_name,
-            M=X_mat.shape[0],
-            D=X_mat.shape[1],
+            M=sample_count,
+            D=J.shape[0],
             K=H.shape[0],
             sweeps=getattr(self.ising_solver, "num_sweeps", 0),
         )
         result = self._solve_ising_tensor(
-            J,
-            H,
+            J_aug,
             W_old_bin,
             dev,
             force_scale=self._force_scale(module, layer_name, force=initial_force),
@@ -663,16 +790,6 @@ class DynamicTargetQUBOOptimizer:
             int_mac_meta=int_meta,
         )
         return result.reshape(output_shape)
-
-    def _solve_shadow_binary_problem(self, X_mat, Z_mat, W_old, dev, dims):
-        J = self._gram_matrix(X_mat)
-        mean, alpha, alpha_flat, W_prox = self._continuous_binary_stats(W_old, dims)
-        Z_mat_norm = Z_mat / alpha_flat.t()
-        H = self._qubo_bias(X_mat, Z_mat_norm)
-
-        init_states = torch.sign(W_prox)
-        result = self._solve_ising_tensor(J, H, init_states, dev)
-        return result.reshape(W_old.shape) * alpha + mean
 
     def _solve_binary_batched(self, module, X, Z_tilde, W_old, layer_name=None, diagnostics=False, int_mac_diagnostics=False):
         dev = X.device
@@ -690,146 +807,35 @@ class DynamicTargetQUBOOptimizer:
         X_2d = X.reshape(X.size(0), -1)              # [N, din]
         Z_2d = Z_tilde.reshape(Z_tilde.size(0), -1)  # [N, dout]
 
-        if getattr(module, "direct", False):
-            return self._solve_direct_binary_problem(
-                X_2d,
-                Z_2d,
-                W_old,
-                module,
-                dev,
-                W_old.shape,
-                layer_name,
-                diagnostics,
-                int_mac_diagnostics,
-            )
-
-        return self._solve_shadow_binary_problem(X_2d, Z_2d, W_old, dev, dims=1)
+        return self._solve_direct_binary_problem(
+            X_2d,
+            Z_2d,
+            W_old,
+            module,
+            dev,
+            W_old.shape,
+            layer_name,
+            diagnostics,
+            int_mac_diagnostics,
+        )
 
     def _solve_conv2d_batched(self, X, Z_tilde, W_old, module, dev, layer_name=None, diagnostics=False, int_mac_diagnostics=False):
         """
         Batched solve for Conv2d layer.
         im2col unfold -> shared J, per-filter h vectors -> single batched solve.
         """
-        _, Cin, _, _ = X.shape
-        Cout, _, K_H, K_W = module.weight.shape
-        fan_in = Cin * K_H * K_W
-        
-        # im2col on GPU
-        X_unfold = F.unfold(X, kernel_size=module.kernel_size, 
-                            dilation=module.dilation, 
-                            padding=module.padding, 
-                            stride=module.stride) 
-        X_mat = X_unfold.transpose(1, 2).reshape(-1, fan_in)       # [N*L, fan_in]
-        Z_mat = Z_tilde.permute(0, 2, 3, 1).reshape(-1, Cout)     # [N*L, Cout]
+        Cout = module.weight.shape[0]
 
-        if getattr(module, "direct", False):
-            return self._solve_direct_binary_problem(
-                X_mat,
-                Z_mat,
-                W_old.reshape(Cout, -1),
-                module,
-                dev,
-                W_old.shape,
-                layer_name,
-                diagnostics,
-                int_mac_diagnostics,
-            )
-
-        return self._solve_shadow_binary_problem(X_mat, Z_mat, W_old, dev, dims=(1, 2, 3))
-
-    def _solve_fixed_point_batched(self, X, Z_tilde, W_old, module, dev):
-        return self._solve_int8_fixed_point_batched(X, Z_tilde, W_old, module, dev)
-
-    def _solve_int8_fixed_point_batched(self, X, Z_tilde, W_old, module, dev):
-        """
-        Bit-Expansion solver for INT8 Fixed-Point layers.
-        Maps each INT8 weight to 7 binary spins (symmetric [-127, 127] mapping).
-
-        Reserved for future INT8 Ising experiments; the current training path
-        only wires BinaryConv2d/BinaryLinear through binary_unscaled QUBO.
-        """
-        # 1. Prepare base problem dimensions and unfolded inputs
-        if isinstance(module, torch.nn.Conv2d):
-            _, Cin, _, _ = X.shape
-            Cout, _, K_H, K_W = module.weight.shape
-            fan_in = Cin * K_H * K_W
-            X_unfold = F.unfold(X, kernel_size=module.kernel_size, dilation=module.dilation, 
-                                padding=module.padding, stride=module.stride)
-            X_mat = X_unfold.transpose(1, 2).reshape(-1, fan_in)
-            Z_mat = Z_tilde.permute(0, 2, 3, 1).reshape(-1, Cout)
-        else: # Linear
-            X_mat = X.view(X.size(0), -1)
-            Z_mat = Z_tilde.view(Z_tilde.size(0), -1)
-            Cout, fan_in = W_old.shape
-            
-        M = X_mat.shape[0]
-        
-        # 2. BNext Dynamic Scale Calculation (Per Channel/Filter)
-        # scaling_factor = 2 * mean(|W|)
-        W_orig = W_old.reshape(Cout, fan_in)
-        scaling_factor = 2.0 * torch.mean(torch.abs(W_orig), dim=1, keepdim=True).detach()
-        W_norm = W_orig / (scaling_factor + 1e-8)
-        
-        # max_val = max(|W_norm|)
-        max_val = torch.amax(torch.abs(W_norm), dim=1, keepdim=True).detach()
-        total_scale = (scaling_factor * max_val) + 1e-8  # [Cout, 1]
-        
-        # 3. Bit coefficients (Symmetric 7-bit: [-127, 127])
-        # Mapping w = total_scale * sum( (2^k/127) * s_k )
-        bits = 7
-        c = torch.tensor([2**i for i in range(bits)], dtype=torch.float32, device=dev) / 127.0
-        
-        # 4. Normalize Base Problem by Total Scale
-        # Adjust Z_tilde to isolate the sum(c_u s_u) part
-        Z_mat_norm = Z_mat / total_scale.t() # [N_batch*L, Cout] / [1, Cout]
-        
-        # J_base = X^T X / M
-        J_base = (X_mat.t() @ X_mat) / M  # [fan_in, fan_in]
-        
-        # H_base = -2.0 * (X^T @ Z_mat_norm) / M
-        H_base = -2.0 * (X_mat.t() @ Z_mat_norm) / M  # [fan_in, Cout]
-        
-        # 5. Bit-Expansion Hamiltonian 
-        ccT = c.unsqueeze(1) @ c.unsqueeze(0)  # [bits, bits]
-        J_exp = torch.kron(J_base, ccT)
-        
-        # Expanded H [Cout, fan_in * 7]
-        # W_prox = (W_orig / total_scale) - normalizing shadow weights to [-1, 1]
-        W_prox = (W_orig - W_orig.mean(dim=1, keepdim=True)) / total_scale
-        H_comp = H_base.t()  # [Cout, fan_in]
-        H_exp = torch.kron(H_comp, c)  # [Cout, fan_in * bits]
-        
-        # 6. Map shadow weights to bitwise initial states (Warm start)
-        W_init_val = (W_prox * 127.0).clamp(-127, 127).round().long()
-        init_states = []
-        for v in W_init_val: # per filter
-            bits_list = []
-            for i in range(fan_in):
-                # Decompose int v_i into 7 spins
-                val = v[i].item()
-                spins = []
-                # Greedily decompose from largest bit
-                for b in range(bits-1, -1, -1):
-                    power = 2**b
-                    if val >= power:
-                        spins.append(1.0)
-                        val -= power
-                    elif val <= -power:
-                        spins.append(-1.0)
-                        val += power
-                    else:
-                        spins.append(1.0 if val >= 0 else -1.0)
-                bits_list.append(torch.tensor(spins[::-1], device=dev))
-            init_states.append(torch.cat(bits_list))
-        init_states = torch.stack(init_states) # [Cout, fan_in * 7]
-        
-        # 6. Solve Expanded Ising Problem
-        result_bits = self.ising_solver.solve_batch(J_exp, H_exp, init_states=init_states)
-        result_bits = torch.tensor(result_bits, dtype=torch.float32, device=dev) # [Cout, fan_in * 7]
-        
-        # 8. Recompose weights from bits: w = total_scale * sum(c_u * s_u)
-        s_reshaped = result_bits.view(Cout, fan_in, bits)
-        w_norm_recomposed = (s_reshaped * c).sum(dim=2) # [Cout, fan_in]
-        
-        w_recomposed = w_norm_recomposed * total_scale
-        return w_recomposed.reshape(W_old.shape)
+        J, H = self._conv_normal_equations(X, Z_tilde, module)
+        return self._solve_direct_binary_couplings(
+            J,
+            H,
+            W_old.reshape(Cout, -1),
+            module,
+            dev,
+            W_old.shape,
+            sample_count=X.shape[0] * Z_tilde.shape[-2] * Z_tilde.shape[-1],
+            layer_name=layer_name,
+            diagnostics=diagnostics,
+            int_mac_diagnostics=int_mac_diagnostics,
+        )

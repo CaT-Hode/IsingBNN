@@ -129,12 +129,11 @@ def build_optimizers(
     ising_beta_sweep_schedule: str,
     ising_update_prob: float,
     ising_eta: float,
-    ising_gamma: float | None = None,
+    ising_gamma: float = 0.0,
+    ising_target_ema_decay: float = 0.99,
+    ising_stage_wise: bool = True,
     ising_update_mode: str = "probabilistic",
-    ising_target_domain: str = "binary_unscaled",
     ising_force_scale_mode: str = "theoretical_bound",
-    ising_force_bound_coeff: float | None = None,
-    ising_force_target_bound: float | None = None,
     ising_diagnostics: bool = False,
     ising_diagnostics_interval: int = 1,
     ising_int_mac_diagnostics: bool = False,
@@ -143,7 +142,6 @@ def build_optimizers(
     ising_int_mac_beta_multiplier: float = 1.0,
     ising_coupling_quant_method: str = "none",
     ising_coupling_quant_bits: int = 8,
-    ising_coupling_quant_target: str = "both",
     compute_profile_scale_mode: str = "actual",
     weight_decay: float = 1e-4,
 ):
@@ -166,10 +164,9 @@ def build_optimizers(
             ising_solver=ising_solver,
             eta=ising_eta,
             gamma=ising_gamma,
-            target_domain=ising_target_domain,
+            target_ema_decay=ising_target_ema_decay,
+            stage_wise=ising_stage_wise,
             force_scale_mode=ising_force_scale_mode,
-            force_bound_coeff=ising_force_bound_coeff,
-            force_target_bound=ising_force_target_bound,
             diagnostics=ising_diagnostics,
             diagnostics_interval=ising_diagnostics_interval,
             int_mac_diagnostics=ising_int_mac_diagnostics,
@@ -178,7 +175,6 @@ def build_optimizers(
             int_mac_beta_multiplier=ising_int_mac_beta_multiplier,
             coupling_quant_method=ising_coupling_quant_method,
             coupling_quant_bits=ising_coupling_quant_bits,
-            coupling_quant_target=ising_coupling_quant_target,
         )
         return _adamw_excluding(model, iter_binary_weight_parameters(model), lr, weight_decay), ising_optimizer
 
@@ -275,12 +271,11 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--ising_step_interval", type=int, default=argparse.SUPPRESS, help="Run the Ising optimizer every N train batches. Default/1 means every batch.")
     parser.add_argument("--ising_eta", type=float, default=argparse.SUPPRESS, help="Target propagation learning rate.")
-    parser.add_argument("--ising_gamma", type=float, default=argparse.SUPPRESS, help="Ignored legacy proximal penalty.")
+    parser.add_argument("--ising_gamma", type=float, default=argparse.SUPPRESS, help="Layer-normalized Hamming trust-region strength.")
+    parser.add_argument("--ising_target_ema_decay", type=float, default=argparse.SUPPRESS, help="Per-output-channel target-gradient EMA decay.")
+    parser.add_argument("--ising_stage_wise", action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS, help="Alternate Ising updates across top-level binary stages.")
     parser.add_argument("--ising_eta_schedule", type=str, default=argparse.SUPPRESS, choices=["legacy_decay", "constant", "lr_ratio"], help="Schedule for Ising eta.")
-    parser.add_argument("--ising_target_domain", type=str, default=argparse.SUPPRESS, choices=["binary_unscaled"], help="Target domain used for direct Ising QUBO construction.")
     parser.add_argument("--ising_force_scale_mode", type=str, default=argparse.SUPPRESS, choices=["theoretical_bound", "none", "batch_rms"], help="Force scaling mode applied inside the p-bit tanh.")
-    parser.add_argument("--ising_force_bound_coeff", type=float, default=argparse.SUPPRESS, help="Ignored legacy force scale multiplier.")
-    parser.add_argument("--ising_force_target_bound", type=float, default=argparse.SUPPRESS, help="Ignored legacy force scale multiplier.")
     parser.add_argument("--ising_diagnostics", action="store_true", default=argparse.SUPPRESS, help="Record compact per-layer Ising solver diagnostics in history.")
     parser.add_argument("--ising_diagnostics_interval", type=int, default=argparse.SUPPRESS, help="Collect Ising diagnostics every N optimizer steps.")
     parser.add_argument("--ising_int_mac_diagnostics", action="store_true", default=argparse.SUPPRESS, help="Record integer-domain Ising MAC distributions before quant scale, force scale, beta, and tanh.")
@@ -293,15 +288,6 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
         default=argparse.SUPPRESS,
         choices=[
             "none",
-            "int_sym_tensor",
-            "int_sym_row_h",
-            "int_sym_stochastic_row_h",
-            "int_affine_tensor",
-            "log2_sym_tensor",
-            "int_sym_shared_jh",
-            "int_sym_stochastic_shared_jh",
-            "int_affine_shared_jh",
-            "log2_sym_shared_jh",
             "int_sym_augmented",
             "int_sym_stochastic_augmented",
             "int_affine_augmented",
@@ -309,10 +295,9 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
             "fp8_e4m3",
             "fp8_e5m2",
         ],
-        help="Fake quantization method for raw J/H before the Ising solver.",
+        help="Whole-J_aug quantization method used by the Ising solver.",
     )
-    parser.add_argument("--ising_coupling_quant_bits", type=int, default=argparse.SUPPRESS, choices=[4, 6, 8], help="J/H coupling quantization bit width.")
-    parser.add_argument("--ising_coupling_quant_target", type=str, default=argparse.SUPPRESS, choices=["both", "J_only", "H_only"], help="Apply J/H coupling quantization to both tensors or one tensor.")
+    parser.add_argument("--ising_coupling_quant_bits", type=int, default=argparse.SUPPRESS, choices=[4, 6, 8], help="Whole-J_aug quantization bit width.")
     parser.add_argument("--compute_profile", action="store_true", default=argparse.SUPPRESS, help="Record compute/timing proxy metrics in history.")
     parser.add_argument("--compute_profile_interval", type=int, default=argparse.SUPPRESS, help="Record compute profile every N batches.")
     parser.add_argument("--compute_profile_scale_mode", type=str, default=argparse.SUPPRESS, choices=["actual", "frozen_scale_control"], help="Keep current Ising scale-gradient semantics or run frozen-scale compute control.")

@@ -137,51 +137,26 @@ class PBitCUDAIsingMachine:
         else:
             return torch.tensor(x, dtype=torch.float32, device=self.device)
 
-    def solve(self, J, h, init_state=None, force_scale=1.0):
-        """
-        Solve a single Ising problem: E(s) = s^T J s + h^T s
-        
-        Returns: numpy array [N] with values in {-1, +1}.
-        """
-        h_t = self._to_tensor(h).view(1, -1)
-        init_states = None if init_state is None else self._to_tensor(init_state).view(1, -1)
-        return self.solve_batch(J, h_t, init_states=init_states, force_scale=force_scale)[0]
-
     def solve_batch(
         self,
-        J,
-        H,
+        J_aug,
         init_states=None,
         force_scale=1.0,
         diagnostics=False,
         int_mac_diagnostics=False,
         int_mac_meta=None,
     ):
-        """
-        Solve K independent Ising problems IN PARALLEL on GPU.
-        All K problems SHARE the same coupling matrix J but have DIFFERENT bias vectors h_k.
-        
-        This is the critical acceleration: instead of K sequential solve() calls,
-        we run all K spin systems as a single [K, N] tensor operation.
-        
-        Args:
-            J: Shared coupling matrix [N, N]. GPU tensor or numpy.
-            H: Bias matrix [K, N] — one row per problem. GPU tensor or numpy.
-            init_states: Optional [K, N] initial spin configs. GPU tensor or numpy.
-            
-        Returns:
-            numpy array [K, N] with values in {-1, +1}.
-        """
+        """Solve a batch of complete fixed-spin augmented Ising systems."""
         self.last_diagnostics = None
         self.last_int_mac_diagnostics = None
         self.last_fixed_spin_values = None
-        J_t = self._to_tensor(J)
-        H_t = self._to_tensor(H)   # [K, N]
+        J_aug = self._to_tensor(J_aug)
         force_scale_t = self._to_tensor(force_scale)
-        
-        N = J_t.shape[0]
-        K = H_t.shape[0]
-        J_aug = self._augment_couplings(J_t, H_t)
+        if J_aug.ndim != 3 or J_aug.shape[-1] != J_aug.shape[-2]:
+            raise ValueError("J_aug must have shape [K, N+1, N+1]")
+
+        K = J_aug.shape[0]
+        N = J_aug.shape[-1] - 1
         int_mac_payload = self._prepare_int_mac_payload(int_mac_meta, device=J_aug.device) if int_mac_diagnostics else None
         
         # Initialize K spin systems in parallel
@@ -215,24 +190,7 @@ class PBitCUDAIsingMachine:
         self.last_int_mac_diagnostics = self._finalize_int_mac_diagnostics(int_mac_payload)
         self.last_fixed_spin_values = best_S[:, -1].detach().cpu()
         
-        return best_S[:, :N].cpu().numpy()
-
-    @staticmethod
-    def _augment_couplings(J_t, H_t):
-        N = J_t.shape[0]
-        K = H_t.shape[0]
-        if J_t.shape != (N, N):
-            raise ValueError("J must be a square matrix")
-        if H_t.shape[1] != N:
-            raise ValueError("H must have shape [K, N] matching J")
-        J_base = J_t.clone()
-        J_base.fill_diagonal_(0.0)
-        J_aug = J_base.new_zeros((K, N + 1, N + 1))
-        J_aug[:, :N, :N] = J_base
-        half_h = 0.5 * H_t
-        J_aug[:, :N, N] = half_h
-        J_aug[:, N, :N] = half_h
-        return J_aug
+        return best_S[:, :N]
 
     def _prepare_int_mac_payload(self, int_mac_meta, *, device):
         if not int_mac_meta:
@@ -409,13 +367,6 @@ class PBitCUDAIsingMachine:
         mac = S[:, :trainable_N] @ J_code.transpose(0, 1)
         force = -2.0 * mac - H_code
         return mac, force
-
-    @staticmethod
-    def _energy_from_j_h(J_t, H_t, S):
-        J_base = J_t.clone()
-        J_base.fill_diagonal_(0.0)
-        JS = S @ J_base
-        return (S * JS).sum(dim=1) + (H_t * S).sum(dim=1)
 
     def _solve_batch_pbit(
         self,

@@ -1,11 +1,14 @@
 import json
+import importlib.util
 import math
 import subprocess
 import sys
 from pathlib import Path
 import textwrap
 
+import pytest
 import torch
+import training
 
 from main import _train_config_from_namespace, build_parser
 from training import (
@@ -93,6 +96,62 @@ def test_default_output_conventions():
     latest_path, best_path = alias_checkpoint_paths(config, "tmp/model.pt")
     assert Path(latest_path).as_posix().endswith("tmp/model_latest.pt")
     assert Path(best_path).as_posix().endswith("tmp/model_best.pt")
+
+
+def test_cli_exposes_modernized_ising_controls_and_rejects_split_quantization():
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "train",
+            "--ising_gamma",
+            "0.15",
+            "--ising_target_ema_decay",
+            "0.95",
+            "--no-ising_stage_wise",
+            "--ising_coupling_quant_method",
+            "int_sym_augmented",
+        ]
+    )
+    config = _train_config_from_namespace(args)
+
+    assert config.ising_gamma == pytest.approx(0.15)
+    assert config.ising_target_ema_decay == pytest.approx(0.95)
+    assert config.ising_stage_wise is False
+    assert config.ising_coupling_quant_method == "int_sym_augmented"
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["train", "--ising_coupling_quant_target", "J_only"])
+
+
+def test_phase_timer_accumulates_cpu_time_without_device_synchronization(monkeypatch):
+    timestamps = iter([10.0, 10.25])
+    monkeypatch.setattr(training.time, "perf_counter", lambda: next(timestamps))
+    timer = training._PhaseTimer(torch.device("cpu"))
+
+    token = timer.start("forward")
+    timer.stop(token)
+
+    assert timer.resolve() == {"forward": pytest.approx(0.25)}
+
+
+def test_modernized_experiment_matrix_is_paired_across_datasets_and_seeds():
+    spec = importlib.util.find_spec("tools.modernized_ising_comparison")
+    assert spec is not None
+    from tools.modernized_ising_comparison import build_cases
+
+    cases = build_cases(epochs=50, seeds=(2026, 2027, 2028))
+
+    assert len(cases) == 18
+    assert {case.dataset for case in cases} == {"mnist", "cifar10"}
+    assert {case.variant for case in cases} == {
+        "classic",
+        "ising_channel_rms_all_layers",
+        "ising_modernized",
+    }
+    for dataset in {"mnist", "cifar10"}:
+        for seed in {2026, 2027, 2028}:
+            paired = [case for case in cases if case.dataset == dataset and case.seed == seed]
+            assert len(paired) == 3
 
 
 def test_cosine_epoch_beta_init_schedule_values():

@@ -1,16 +1,16 @@
 import torch
+import torch.nn.functional as F
 import pytest
 
 from main import build_model, build_optimizers
 from models.bnn import (
     BinaryConv2d,
     BinaryLinear,
-    QuantizeINT8Linear,
     iter_binary_scale_parameters,
     iter_binary_weight_parameters,
 )
+from solver import quantization
 from solver.hybrid_optimizer import DynamicTargetQUBOOptimizer
-from solver.quantization import quantize_couplings, quantize_couplings_with_int_metadata
 
 
 def _build_optimizers(model, mode="ising"):
@@ -27,6 +27,76 @@ def _build_optimizers(model, mode="ising"):
         ising_gamma=0.01,
         weight_decay=1e-4,
     )
+
+
+def test_augmented_quantization_contract_api_exists():
+    assert hasattr(quantization, "AugmentedQuantization")
+    assert hasattr(quantization, "augment_couplings")
+    assert hasattr(quantization, "quantize_augmented_couplings")
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "none",
+        "fp8_e4m3",
+        "fp8_e5m2",
+        "int_sym_augmented",
+        "int_affine_augmented",
+        "int_sym_stochastic_augmented",
+        "log2_sym_augmented",
+    ],
+)
+def test_augmented_quantization_contract_quantizes_complete_matrix(method):
+    J = torch.tensor([[9.0, 1.25], [1.25, -7.0]])
+    H = torch.tensor([[2.0, -3.0], [-4.0, 5.0]])
+
+    J_aug = quantization.augment_couplings(J, H)
+    result = quantization.quantize_augmented_couplings(J_aug, method=method, bits=8)
+
+    assert J_aug.shape == (2, 3, 3)
+    assert torch.count_nonzero(torch.diagonal(J_aug, dim1=-2, dim2=-1)) == 0
+    assert torch.equal(J_aug[:, :2, 2], 0.5 * H)
+    assert torch.equal(J_aug[:, 2, :2], 0.5 * H)
+    assert result.value.shape == J_aug.shape
+    assert result.stats["source"] == "augmented_fixed_spin"
+    assert result.stats["total_elements"] == J_aug.numel()
+
+
+@pytest.mark.parametrize("method", ["int_sym_augmented", "int_affine_augmented"])
+def test_augmented_quantization_contract_integer_code_reconstructs_value(method):
+    J = torch.tensor([[0.0, 1.25], [1.25, 0.0]])
+    H = torch.tensor([[2.0, -3.0], [-4.0, 5.0]])
+    J_aug = quantization.augment_couplings(J, H)
+
+    result = quantization.quantize_augmented_couplings(J_aug, method=method, bits=8)
+
+    assert result.code is not None
+    assert result.scale is not None
+    assert torch.allclose(result.code * result.scale, result.value)
+
+
+def test_augmented_solver_contract_returns_device_local_tensor():
+    from solver.cuda_ising import PBitCUDAIsingMachine
+
+    J = torch.tensor([[0.0, -1.0], [-1.0, 0.0]])
+    H = torch.tensor([[0.25, -0.5], [-0.75, 0.5]])
+    J_aug = quantization.augment_couplings(J, H)
+    init_states = torch.ones(2, 2)
+    solver = PBitCUDAIsingMachine(
+        num_sweeps=2,
+        beta_init=0.1,
+        beta_final=1.0,
+        update_prob=1.0,
+        device=torch.device("cpu"),
+    )
+
+    result = solver.solve_batch(J_aug, init_states=init_states)
+
+    assert isinstance(result, torch.Tensor)
+    assert result.device == J_aug.device
+    assert result.shape == init_states.shape
+    assert torch.all(solver.last_fixed_spin_values == 1)
 
 
 def test_ising_optimizer_excludes_binary_weights_from_adamw():
@@ -162,9 +232,9 @@ def test_train_clears_eval_binary_conv_cache():
 
 
 class _AllNegativeSolver:
-    def solve_batch(self, J, H, init_states=None, force_scale=1.0, diagnostics=False):
+    def solve_batch(self, J_aug, init_states=None, force_scale=1.0, diagnostics=False):
         self.last_diagnostics = None
-        return -torch.ones_like(H).cpu().numpy()
+        return -torch.ones_like(init_states)
 
 
 class _CaptureSolver:
@@ -172,15 +242,17 @@ class _CaptureSolver:
         self.calls = []
         self.last_diagnostics = None
 
-    def solve_batch(self, J, H, init_states=None, force_scale=1.0, diagnostics=False):
+    def solve_batch(self, J_aug, init_states=None, force_scale=1.0, diagnostics=False):
+        trainable_n = J_aug.shape[-1] - 1
         self.calls.append({
-            "J": J.detach().clone(),
-            "H": H.detach().clone(),
+            "J_aug": J_aug.detach().clone(),
+            "J": J_aug[0, :trainable_n, :trainable_n].detach().clone(),
+            "H": (2.0 * J_aug[:, :trainable_n, -1]).detach().clone(),
             "init_states": init_states.detach().clone(),
             "force_scale": force_scale,
             "diagnostics": diagnostics,
         })
-        return init_states.detach().cpu().numpy()
+        return init_states.detach().clone()
 
 
 def test_direct_binary_ising_step_writes_pure_spins():
@@ -236,12 +308,13 @@ def test_direct_binary_target_uses_unscaled_output_and_scaled_gradient():
     W_bin = torch.tensor([[1.0, 1.0], [-1.0, 1.0]])
     Z_binary = X @ W_bin.t()
     grad_binary = dZ * torch.tensor([[2.0, 10.0]])
-    Z_tilde = Z_binary - 0.5 * grad_binary / (grad_binary.std() + 1e-8)
+    channel_rms = torch.sqrt(torch.mean(grad_binary.square(), dim=0, keepdim=True) + 1e-8)
+    Z_tilde = Z_binary - 0.5 * grad_binary / channel_rms
     expected_h = -2.0 * ((X.t() @ Z_tilde) / X.shape[0]).t()
     assert torch.allclose(solver.calls[0]["H"], expected_h)
 
 
-def test_gamma_is_accepted_but_ignored_in_direct_qubo_bias():
+def test_hamming_trust_region_shifts_only_direct_qubo_bias():
     layer = BinaryLinear(2, 2, bias=False)
     with torch.no_grad():
         layer.weight.copy_(torch.tensor([[1.0, -1.0], [-1.0, 1.0]]))
@@ -251,7 +324,7 @@ def test_gamma_is_accepted_but_ignored_in_direct_qubo_bias():
     dZ = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
     calls = []
 
-    for gamma in [None, 999.0]:
+    for gamma in [0.0, 0.25]:
         model = torch.nn.Sequential(layer)
         solver = _CaptureSolver()
         optimizer = DynamicTargetQUBOOptimizer(
@@ -265,23 +338,125 @@ def test_gamma_is_accepted_but_ignored_in_direct_qubo_bias():
         optimizer.step()
         calls.append(solver.calls[0]["H"])
 
-    assert torch.allclose(calls[0], calls[1])
+    W_old_bin = torch.tensor([[1.0, -1.0], [-1.0, 1.0]])
+    effective_gamma = 0.25 * torch.sqrt(torch.mean(calls[0] * calls[0]))
+    assert torch.allclose(calls[1], calls[0] - effective_gamma * W_old_bin)
 
 
-def test_theoretical_force_scale_uses_only_fan_in_and_ignores_multiplier():
+def test_per_channel_ema_rms_linear_and_conv_recurrence():
+    linear = BinaryLinear(2, 2, bias=False)
+    optimizer = DynamicTargetQUBOOptimizer(
+        model=torch.nn.Sequential(linear),
+        ising_solver=_CaptureSolver(),
+        eta=0.1,
+        gamma=0.0,
+        target_ema_decay=0.5,
+    )
+    linear_grad_1 = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    linear_grad_2 = torch.tensor([[2.0, 1.0], [2.0, 5.0]])
+
+    linear_rms_1 = optimizer._update_target_rms("linear", linear, linear_grad_1)
+    linear_rms_2 = optimizer._update_target_rms("linear", linear, linear_grad_2)
+
+    linear_m2_1 = torch.mean(linear_grad_1.square(), dim=0, keepdim=True)
+    linear_m2_2 = torch.mean(linear_grad_2.square(), dim=0, keepdim=True)
+    assert linear_rms_1.shape == (1, 2)
+    assert torch.allclose(linear_rms_1, torch.sqrt(linear_m2_1 + 1e-8))
+    assert torch.allclose(linear_rms_2, torch.sqrt(0.5 * linear_m2_1 + 0.5 * linear_m2_2 + 1e-8))
+
+    conv = BinaryConv2d(1, 2, kernel_size=1, bias=False)
+    conv_grad = torch.arange(1.0, 17.0).reshape(2, 2, 2, 2)
+    conv_optimizer = DynamicTargetQUBOOptimizer(
+        model=torch.nn.Sequential(conv),
+        ising_solver=_CaptureSolver(),
+        eta=0.1,
+        gamma=0.0,
+        target_ema_decay=0.5,
+    )
+
+    conv_rms = conv_optimizer._update_target_rms("conv", conv, conv_grad)
+
+    expected_conv = torch.sqrt(torch.mean(conv_grad.square(), dim=(0, 2, 3), keepdim=True) + 1e-8)
+    assert conv_rms.shape == (1, 2, 1, 1)
+    assert torch.allclose(conv_rms, expected_conv)
+
+
+def test_stage_wise_alternating_updates_one_top_level_stage_per_step():
+    class ThreeStageModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer1 = torch.nn.Sequential(BinaryLinear(2, 2, bias=False))
+            self.layer2 = torch.nn.Sequential(BinaryLinear(2, 2, bias=False))
+            self.layer3 = torch.nn.Sequential(BinaryLinear(2, 2, bias=False))
+            for module in self.modules():
+                if isinstance(module, BinaryLinear):
+                    with torch.no_grad():
+                        module.weight.fill_(1.0)
+                        module.scale.fill_(1.0)
+                    module.set_direct(True)
+
+        def forward(self, x):
+            return self.layer3(self.layer2(self.layer1(x)))
+
+    model = ThreeStageModel()
+    optimizer = DynamicTargetQUBOOptimizer(
+        model=model,
+        ising_solver=_AllNegativeSolver(),
+        eta=0.1,
+        gamma=0.0,
+        stage_wise=True,
+    )
+
+    model(torch.ones(2, 2, requires_grad=True)).sum().backward()
+    assert set(optimizer.record) == {"layer1.0"}
+    assert set(optimizer.record["layer1.0"]) == {"X", "dZ"}
+    optimizer.step()
+
+    assert optimizer.stage_names == ("layer1", "layer2", "layer3")
+    assert optimizer.active_stage == "layer2"
+    assert optimizer.stage_update_counts == {"layer1": 1, "layer2": 0, "layer3": 0}
+    assert torch.all(model.layer1[0].weight == -1.0)
+    assert torch.all(model.layer2[0].weight == 1.0)
+    assert torch.all(model.layer3[0].weight == 1.0)
+    summary = optimizer.state_summary()
+    assert summary["active_stage"] == "layer2"
+    assert summary["stage_update_counts"] == {"layer1": 1, "layer2": 0, "layer3": 0}
+    assert "layer1.0" in summary["target_rms"]
+
+
+def test_chunked_normal_equations_match_full_unfold_reference():
+    layer = BinaryConv2d(2, 3, kernel_size=3, padding=1, bias=False)
+    optimizer = DynamicTargetQUBOOptimizer(
+        model=torch.nn.Sequential(layer),
+        ising_solver=_CaptureSolver(),
+        eta=0.1,
+        gamma=0.0,
+    )
+    X = torch.randn(4, 2, 5, 5)
+    Z = torch.randn(4, 3, 5, 5)
+    unfolded = F.unfold(X, kernel_size=3, padding=1)
+    X_mat = unfolded.transpose(1, 2).reshape(-1, 18)
+    Z_mat = Z.permute(0, 2, 3, 1).reshape(-1, 3)
+    expected_J = X_mat.t() @ X_mat / X_mat.shape[0]
+    expected_H = -2.0 * (X_mat.t() @ Z_mat / X_mat.shape[0]).t()
+
+    J, H = optimizer._conv_normal_equations(X, Z, layer, max_patch_rows=30)
+
+    assert torch.allclose(J, expected_J, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(H, expected_H, atol=1e-6, rtol=1e-5)
+
+
+def test_theoretical_force_scale_uses_inverse_fan_in():
     layer = BinaryConv2d(32, 1, kernel_size=3, bias=False)
     layer.set_direct(True)
     optimizer = DynamicTargetQUBOOptimizer(
         model=torch.nn.Sequential(layer),
         ising_solver=_CaptureSolver(),
-        force_bound_coeff=3.0,
-        force_target_bound=1.0,
     )
 
     assert optimizer._fan_in(layer) == 3 * 3 * 32
     assert optimizer._force_scale(layer, "conv") == 1.0 / (3 * 3 * 32)
     assert optimizer.layer_force_scales["conv"]["fan_in"] == 288
-    assert optimizer.layer_force_scales["conv"]["ignored_force_scale_multiplier"] is True
 
 
 def test_batch_rms_force_scale_uses_current_force_rms():
@@ -291,8 +466,6 @@ def test_batch_rms_force_scale_uses_current_force_rms():
         model=torch.nn.Sequential(layer),
         ising_solver=_CaptureSolver(),
         force_scale_mode="batch_rms",
-        force_bound_coeff=2.0,
-        force_target_bound=3.0,
     )
     force = torch.tensor([[3.0, 4.0]])
     expected_rms = torch.sqrt(torch.mean(force * force)).item()
@@ -301,148 +474,6 @@ def test_batch_rms_force_scale_uses_current_force_rms():
 
     assert scale == 1.0 / expected_rms
     assert optimizer.layer_force_scales["linear"]["force_rms"] == expected_rms
-
-
-def test_coupling_quantization_none_preserves_j_h():
-    J = torch.tensor([[0.0, 0.25], [0.25, 0.0]])
-    H = torch.tensor([[0.1, -0.3], [0.7, -1.1]])
-
-    J_q, H_q, stats = quantize_couplings(J, H, method="none", bits=8, target="both")
-
-    assert torch.equal(J_q, J)
-    assert torch.equal(H_q, H)
-    assert stats["J"]["mse"] == 0.0
-    assert stats["H"]["mse"] == 0.0
-
-
-def test_coupling_quantization_int_and_fp8_roundtrip_to_float32():
-    J = torch.tensor([[0.0, 0.123], [0.456, -0.789]])
-    H = torch.tensor([[0.111, -0.222], [0.333, -0.444]])
-
-    J_i, H_i, int_stats = quantize_couplings(J, H, method="int_sym_row_h", bits=4, target="both")
-    J_f, H_f, fp8_stats = quantize_couplings(J, H, method="fp8_e4m3", bits=8, target="both")
-
-    assert J_i.dtype == torch.float32
-    assert H_i.dtype == torch.float32
-    assert J_f.dtype == torch.float32
-    assert H_f.dtype == torch.float32
-    assert int_stats["J"]["saturation_rate"] >= 0.0
-    assert fp8_stats["H"]["fp8_dtype"] == "float8_e4m3fn"
-
-
-def test_shared_jh_quantization_uses_one_scale_for_j_and_h():
-    J = torch.tensor([[0.0, 0.125], [1.5, -2.0]])
-    H = torch.tensor([[0.25, -0.5], [3.0, -4.0]])
-
-    J_q, H_q, stats = quantize_couplings(J, H, method="int_sym_shared_jh", bits=8, target="both")
-
-    assert J_q.dtype == torch.float32
-    assert H_q.dtype == torch.float32
-    assert stats["joint"]["source"] == "shared_jh"
-    assert stats["J"]["scale_mean"] == pytest.approx(stats["H"]["scale_mean"])
-    expected_scale = torch.cat([J.abs().reshape(-1), H.abs().reshape(-1)]).max().item() / 127.0
-    assert stats["joint"]["scale_mean"] == pytest.approx(expected_scale)
-
-
-def test_shared_symmetric_int_mac_codes_reconstruct_dequantized_force():
-    J = torch.tensor([[0.0, 0.125], [1.5, -2.0]])
-    H = torch.tensor([[0.25, -0.5], [3.0, -4.0]])
-    S = torch.tensor([[1.0, -1.0], [-1.0, -1.0]])
-
-    J_q, H_q, _stats, meta = quantize_couplings_with_int_metadata(
-        J,
-        H,
-        method="int_sym_shared_jh",
-        bits=8,
-        target="both",
-    )
-
-    force_int = -2.0 * (S @ meta["J_code"].t()) - meta["H_code"]
-    force_float = -2.0 * (S @ J_q.t()) - H_q
-    assert meta["source"] == "shared_jh"
-    assert meta["encoding"] == "symmetric"
-    assert torch.allclose(force_int * meta["scale"], force_float)
-
-
-def test_shared_affine_int_mac_uses_centered_codes():
-    J = torch.tensor([[0.0, 0.125], [1.5, -2.0]])
-    H = torch.tensor([[0.25, -0.5], [3.0, -4.0]])
-    S = torch.tensor([[1.0, -1.0], [-1.0, -1.0]])
-
-    J_q, H_q, _stats, meta = quantize_couplings_with_int_metadata(
-        J,
-        H,
-        method="int_affine_shared_jh",
-        bits=8,
-        target="both",
-    )
-
-    force_int = -2.0 * (S @ meta["J_code"].t()) - meta["H_code"]
-    force_float = -2.0 * (S @ J_q.t()) - H_q
-    assert meta["encoding"] == "affine"
-    assert meta["zero_point"] is not None
-    assert torch.allclose(force_int * meta["scale"], force_float)
-
-
-def test_augmented_quantization_merges_h_into_fixed_spin_couplings():
-    J = torch.tensor([[0.2, 0.125], [1.5, -2.0]])
-    H = torch.tensor([[0.25, -0.5], [3.0, -4.0]])
-
-    J_q, H_q, stats = quantize_couplings(J, H, method="int_sym_augmented", bits=8, target="both")
-
-    assert J_q.dtype == torch.float32
-    assert H_q.dtype == torch.float32
-    assert stats["joint"]["source"] == "augmented_fixed_spin"
-    assert stats["joint"]["augmented_elements"] == H.shape[0] * (J.shape[0] + 1) ** 2
-    assert torch.allclose(torch.diag(J_q), torch.zeros(J.shape[0]))
-
-
-def test_augmented_int_mac_codes_reconstruct_dequantized_force():
-    from solver.cuda_ising import PBitCUDAIsingMachine
-
-    J = torch.tensor([[0.2, 0.125], [1.5, -2.0]])
-    H = torch.tensor([[0.25, -0.5], [3.0, -4.0]])
-    S = torch.tensor([[1.0, -1.0], [-1.0, -1.0]])
-
-    J_q, H_q, _stats, meta = quantize_couplings_with_int_metadata(
-        J,
-        H,
-        method="int_affine_augmented",
-        bits=8,
-        target="both",
-    )
-
-    S_ext = torch.cat([S, torch.ones(S.shape[0], 1)], dim=1)
-    mac_int = torch.bmm(S_ext.unsqueeze(1), meta["J_aug_code"].transpose(1, 2)).squeeze(1)
-    force_int = -2.0 * mac_int[:, :S.shape[1]]
-    J_aug_q = PBitCUDAIsingMachine._augment_couplings(J_q, H_q)
-    mac_float = torch.bmm(S_ext.unsqueeze(1), J_aug_q.transpose(1, 2)).squeeze(1)
-    force_float = -2.0 * mac_float[:, :S.shape[1]]
-    assert meta["source"] == "augmented_fixed_spin"
-    assert torch.allclose(force_int * meta["scale"], force_float)
-
-
-def test_shared_and_augmented_quantization_require_both_target():
-    J = torch.eye(2)
-    H = torch.ones(1, 2)
-
-    with pytest.raises(ValueError, match="target='both'"):
-        quantize_couplings(J, H, method="int_sym_shared_jh", bits=8, target="J_only")
-    with pytest.raises(ValueError, match="target='both'"):
-        quantize_couplings(J, H, method="int_sym_augmented", bits=8, target="H_only")
-
-
-def test_stochastic_coupling_quantization_reproducible_with_seed():
-    J = torch.tensor([[0.0, 0.123], [0.456, -0.789]])
-    H = torch.tensor([[0.111, -0.222], [0.333, -0.444]])
-
-    torch.manual_seed(123)
-    first = quantize_couplings(J, H, method="int_sym_stochastic_row_h", bits=4, target="both")
-    torch.manual_seed(123)
-    second = quantize_couplings(J, H, method="int_sym_stochastic_row_h", bits=4, target="both")
-
-    assert torch.equal(first[0], second[0])
-    assert torch.equal(first[1], second[1])
 
 
 def test_direct_binary_initial_force_uses_quantized_j_h():
@@ -457,9 +488,8 @@ def test_direct_binary_initial_force_uses_quantized_j_h():
         ising_solver=solver,
         eta=0.1,
         force_scale_mode="none",
-        coupling_quant_method="int_sym_tensor",
+        coupling_quant_method="int_sym_augmented",
         coupling_quant_bits=4,
-        coupling_quant_target="both",
     )
     captured_force = {}
     original_force_scale = optimizer._force_scale
@@ -474,23 +504,28 @@ def test_direct_binary_initial_force_uses_quantized_j_h():
     optimizer.record = {"0": {"X": X, "Z": torch.empty_like(dZ), "dZ": dZ}}
 
     W_bin = optimizer._sign_no_zero(layer.weight.detach())
-    Z_tilde = optimizer._binary_target(layer, X, dZ, layer.weight.detach())
+    Z_tilde = optimizer._binary_target("0", layer, X, dZ, layer.weight.detach())
     J = optimizer._gram_matrix(X)
     H = optimizer._qubo_bias(X, Z_tilde)
-    J_q, H_q, _ = quantize_couplings(J, H, method="int_sym_tensor", bits=4, target="both")
-    expected_force = -2.0 * (W_bin @ J_q.t()) - H_q
+    J_aug = quantization.augment_couplings(J, H)
+    J_aug_q = quantization.quantize_augmented_couplings(
+        J_aug,
+        method="int_sym_augmented",
+        bits=4,
+    ).value
+    S_aug = torch.cat([W_bin, torch.ones(W_bin.shape[0], 1)], dim=1)
+    expected_force = -2.0 * torch.bmm(S_aug.unsqueeze(1), J_aug_q.transpose(1, 2)).squeeze(1)[:, :-1]
 
     optimizer.step()
 
-    assert torch.allclose(solver.calls[0]["J"], J_q)
-    assert torch.allclose(solver.calls[0]["H"], H_q)
+    assert torch.allclose(solver.calls[0]["J_aug"], J_aug_q)
     assert torch.allclose(captured_force["force"], expected_force)
     quant_stats = optimizer.flush_quantization_stats()["0"]
-    assert quant_stats["method"] == "int_sym_tensor"
+    assert quant_stats["method"] == "int_sym_augmented"
     assert quant_stats["bits"] == 4
-    assert quant_stats["target"] == "both"
-    assert quant_stats["quantized_element_ops"] == 6
-    assert quant_stats["quantized_element_ops_per_batch"] == 6
+    assert quant_stats["source"] == "augmented_fixed_spin"
+    assert quant_stats["quantized_element_ops"] == J_aug.numel()
+    assert quant_stats["quantized_element_ops_per_batch"] == J_aug.numel()
 
 
 def test_compute_profiler_conv_and_linear_mac_proxy():
@@ -535,9 +570,10 @@ def test_solver_applies_force_scale_inside_pbit_activation():
     init = torch.tensor([[-1.0]])
 
     torch.manual_seed(0)
-    unscaled = solver.solve_batch(J, H, init_states=init, force_scale=0.0)
+    J_aug = quantization.augment_couplings(J, H)
+    unscaled = solver.solve_batch(J_aug, init_states=init, force_scale=0.0)
     torch.manual_seed(0)
-    scaled = solver.solve_batch(J, H, init_states=init, force_scale=1.0)
+    scaled = solver.solve_batch(J_aug, init_states=init, force_scale=1.0)
 
     assert unscaled[0, 0] == -1.0
     assert scaled[0, 0] == 1.0
@@ -558,7 +594,12 @@ def test_solver_records_compact_diagnostics_when_requested():
     H = torch.tensor([[-1.0, 1.0]])
     init = torch.tensor([[-1.0, 1.0]])
 
-    solver.solve_batch(J, H, init_states=init, force_scale=1.0, diagnostics=True)
+    solver.solve_batch(
+        quantization.augment_couplings(J, H),
+        init_states=init,
+        force_scale=1.0,
+        diagnostics=True,
+    )
 
     diagnostics = solver.last_diagnostics
     assert diagnostics is not None
@@ -582,17 +623,27 @@ def test_solver_records_integer_mac_diagnostics_before_scale_and_tanh():
     J = torch.tensor([[0.0, 0.25], [0.25, 0.0]])
     H = torch.tensor([[1.0, -1.0]])
     init = torch.tensor([[1.0, -1.0]])
-    J_q, H_q, _stats, meta = quantize_couplings_with_int_metadata(
-        J,
-        H,
+    result = quantization.quantize_augmented_couplings(
+        quantization.augment_couplings(J, H),
         method="int_sym_augmented",
         bits=8,
-        target="both",
     )
+    meta = {
+        "method": "int_sym_augmented",
+        "bits": 8,
+        "source": "augmented_fixed_spin",
+        "encoding": "symmetric",
+        "scale": result.scale,
+        "zero_point": result.zero_point,
+        "qmin": result.qmin,
+        "qmax": result.qmax,
+        "J_aug_code": result.code,
+        "force_multiplier": -2.0,
+        "beta_effective_multiplier": 1.0,
+    }
 
     solver.solve_batch(
-        J_q,
-        H_q,
+        result.value,
         init_states=init,
         force_scale=1.0,
         int_mac_diagnostics=True,
@@ -621,20 +672,27 @@ def test_augmented_int_mac_diagnostics_can_fold_factor_two_into_beta():
     J = torch.tensor([[0.0, 0.25], [0.25, 0.0]])
     H = torch.tensor([[1.0, -1.0]])
     init = torch.tensor([[1.0, -1.0]])
-    J_q, H_q, _stats, meta = quantize_couplings_with_int_metadata(
-        J,
-        H,
+    result = quantization.quantize_augmented_couplings(
+        quantization.augment_couplings(J, H),
         method="int_sym_augmented",
         bits=8,
-        target="both",
     )
-    meta = dict(meta)
+    meta = {
+        "method": "int_sym_augmented",
+        "bits": 8,
+        "source": "augmented_fixed_spin",
+        "encoding": "symmetric",
+        "scale": result.scale,
+        "zero_point": result.zero_point,
+        "qmin": result.qmin,
+        "qmax": result.qmax,
+        "J_aug_code": result.code,
+    }
     meta["force_multiplier"] = -1.0
     meta["beta_effective_multiplier"] = 2.0
 
     solver.solve_batch(
-        J_q,
-        H_q,
+        result.value,
         init_states=init,
         force_scale=1.0,
         int_mac_diagnostics=True,
@@ -655,10 +713,10 @@ def test_solver_augmented_hamiltonian_matches_explicit_h_energy():
     J = torch.tensor([[0.0, 0.25], [0.25, 0.0]])
     H = torch.tensor([[1.5, -0.5], [-0.25, 0.75]])
     S = torch.tensor([[1.0, -1.0], [-1.0, -1.0]])
-    J_aug = PBitCUDAIsingMachine._augment_couplings(J, H)
+    J_aug = quantization.augment_couplings(J, H)
     S_aug = torch.cat([S, torch.ones(S.shape[0], 1)], dim=1)
 
-    explicit = PBitCUDAIsingMachine._energy_from_j_h(J, H, S)
+    explicit = (S * (S @ J)).sum(dim=1) + (H * S).sum(dim=1)
     augmented = PBitCUDAIsingMachine._energy(J_aug, S_aug)
 
     assert torch.allclose(augmented, explicit)
@@ -678,7 +736,11 @@ def test_solver_keeps_augmented_fixed_spin_at_one():
     H = torch.tensor([[10.0, -10.0]])
     init = torch.tensor([[-1.0, 1.0]])
 
-    solver.solve_batch(J, H, init_states=init, force_scale=1.0)
+    solver.solve_batch(
+        quantization.augment_couplings(J, H),
+        init_states=init,
+        force_scale=1.0,
+    )
 
     assert torch.all(solver.last_fixed_spin_values == 1.0)
 
@@ -743,29 +805,3 @@ def test_solver_supports_fixed_checkerboard_update_mask():
         [0.0, 1.0, 0.0, 1.0],
     ])
     assert torch.equal(mask, expected)
-
-
-def test_int8_fixed_point_path_remains_callable():
-    layer = QuantizeINT8Linear(2, 1, bias=False)
-    with torch.no_grad():
-        layer.weight.copy_(torch.tensor([[0.25, -0.5]]))
-    solver = _CaptureSolver()
-    optimizer = DynamicTargetQUBOOptimizer(
-        model=torch.nn.Sequential(),
-        ising_solver=solver,
-        gamma=0.01,
-    )
-
-    X = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
-    Z_tilde = torch.tensor([[0.25], [-0.25]])
-    new_weight = optimizer._solve_int8_fixed_point_batched(
-        X,
-        Z_tilde,
-        layer.weight.detach(),
-        layer,
-        torch.device("cpu"),
-    )
-
-    assert new_weight.shape == layer.weight.shape
-    assert solver.calls[0]["J"].shape == (14, 14)
-    assert solver.calls[0]["H"].shape == (1, 14)

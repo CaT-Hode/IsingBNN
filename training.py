@@ -35,9 +35,38 @@ def _log(message: str) -> None:
     print(message, flush=True)
 
 
-def _sync_if_cuda(device: torch.device) -> None:
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
+class _PhaseTimer:
+    """Accumulate phase timings without synchronizing the CUDA pipeline."""
+
+    def __init__(self, device: torch.device):
+        self.device = device
+        self._seconds = {}
+        self._cuda_events = []
+
+    def start(self, phase: str):
+        if self.device.type == "cuda":
+            event = torch.cuda.Event(enable_timing=True)
+            event.record()
+            return phase, event
+        return phase, time.perf_counter()
+
+    def stop(self, token) -> None:
+        phase, start = token
+        if self.device.type == "cuda":
+            end = torch.cuda.Event(enable_timing=True)
+            end.record()
+            self._cuda_events.append((phase, start, end))
+            return
+        self._seconds[phase] = self._seconds.get(phase, 0.0) + (time.perf_counter() - start)
+
+    def resolve(self) -> dict[str, float]:
+        if self._cuda_events:
+            torch.cuda.synchronize(self.device)
+            for phase, start, end in self._cuda_events:
+                seconds = start.elapsed_time(end) / 1000.0
+                self._seconds[phase] = self._seconds.get(phase, 0.0) + seconds
+            self._cuda_events.clear()
+        return dict(self._seconds)
 
 
 class _ComputeProfiler:
@@ -206,12 +235,11 @@ class TrainConfig:
     ising_update_mode: str = "probabilistic"
     ising_step_interval: int | None = None
     ising_eta: float = 0.4
-    ising_gamma: float | None = None
+    ising_gamma: float = 0.0
+    ising_target_ema_decay: float = 0.99
+    ising_stage_wise: bool = True
     ising_eta_schedule: str = "lr_ratio"
-    ising_target_domain: str = "binary_unscaled"
     ising_force_scale_mode: str = "theoretical_bound"
-    ising_force_bound_coeff: float | None = None
-    ising_force_target_bound: float | None = None
     ising_diagnostics: bool = False
     ising_diagnostics_interval: int = 1
     ising_int_mac_diagnostics: bool = False
@@ -220,7 +248,6 @@ class TrainConfig:
     ising_int_mac_beta_multiplier: float = 1.0
     ising_coupling_quant_method: str = "none"
     ising_coupling_quant_bits: int = 8
-    ising_coupling_quant_target: str = "both"
     compute_profile: bool = False
     compute_profile_interval: int = 1
     compute_profile_scale_mode: str = "actual"
@@ -555,6 +582,7 @@ def _epoch_history(
     current_ising_eta: float | None,
     current_ising_beta_init: float | None,
     current_ising_layer_force_scales: dict | None,
+    current_ising_state: dict | None,
     current_ising_diagnostics: dict | None,
     current_ising_int_mac_diagnostics: dict | None,
     current_ising_quantization_stats: dict | None,
@@ -590,8 +618,9 @@ def _epoch_history(
         "max_test_batches": config.max_test_batches,
         "ising_eta": current_ising_eta,
         "ising_eta_schedule": config.ising_eta_schedule if config.mode == "ising" else None,
-        "ising_gamma_ignored": config.ising_gamma is not None if config.mode == "ising" else None,
-        "ising_gamma_ignored_value": config.ising_gamma if config.mode == "ising" else None,
+        "ising_gamma": config.ising_gamma if config.mode == "ising" else None,
+        "ising_target_ema_decay": config.ising_target_ema_decay if config.mode == "ising" else None,
+        "ising_stage_wise": config.ising_stage_wise if config.mode == "ising" else None,
         "ising_beta_init_current": current_ising_beta_init,
         "ising_beta_init_schedule": config.ising_beta_init_schedule if config.mode == "ising" else None,
         "ising_beta_init_end": config.ising_beta_init_end if config.mode == "ising" else None,
@@ -601,19 +630,11 @@ def _epoch_history(
         "acceptance_probability": config.ising_update_prob if config.mode == "ising" else None,
         "ising_update_mode": config.ising_update_mode if config.mode == "ising" else None,
         "ising_step_interval": config.ising_step_interval if config.mode == "ising" else None,
-        "ising_target_domain": config.ising_target_domain if config.mode == "ising" else None,
         "ising_force_scale_mode": config.ising_force_scale_mode if config.mode == "ising" else None,
-        "ising_force_bound_coeff": config.ising_force_bound_coeff if config.mode == "ising" else None,
-        "ising_force_target_bound": config.ising_force_target_bound if config.mode == "ising" else None,
         "ising_coupling_quant_method": config.ising_coupling_quant_method if config.mode == "ising" else None,
         "ising_coupling_quant_bits": config.ising_coupling_quant_bits if config.mode == "ising" else None,
-        "ising_coupling_quant_target": config.ising_coupling_quant_target if config.mode == "ising" else None,
-        "ignored_force_scale_multiplier": (
-            (config.ising_force_bound_coeff is not None or config.ising_force_target_bound is not None)
-            if config.mode == "ising"
-            else None
-        ),
         "ising_layer_force_scales": current_ising_layer_force_scales,
+        "ising_optimizer_state": current_ising_state,
         "ising_diagnostics_enabled": config.ising_diagnostics if config.mode == "ising" else None,
         "ising_diagnostics_interval": config.ising_diagnostics_interval if config.mode == "ising" else None,
         "ising_diagnostics": current_ising_diagnostics,
@@ -735,10 +756,9 @@ def run_training(config: TrainConfig) -> dict:
         ising_update_mode=config.ising_update_mode,
         ising_eta=config.ising_eta,
         ising_gamma=config.ising_gamma,
-        ising_target_domain=config.ising_target_domain,
+        ising_target_ema_decay=config.ising_target_ema_decay,
+        ising_stage_wise=config.ising_stage_wise,
         ising_force_scale_mode=config.ising_force_scale_mode,
-        ising_force_bound_coeff=config.ising_force_bound_coeff,
-        ising_force_target_bound=config.ising_force_target_bound,
         ising_diagnostics=config.ising_diagnostics,
         ising_diagnostics_interval=config.ising_diagnostics_interval,
         ising_int_mac_diagnostics=config.ising_int_mac_diagnostics,
@@ -747,7 +767,6 @@ def run_training(config: TrainConfig) -> dict:
         ising_int_mac_beta_multiplier=config.ising_int_mac_beta_multiplier,
         ising_coupling_quant_method=config.ising_coupling_quant_method,
         ising_coupling_quant_bits=config.ising_coupling_quant_bits,
-        ising_coupling_quant_target=config.ising_coupling_quant_target,
         compute_profile_scale_mode=config.compute_profile_scale_mode,
         weight_decay=config.weight_decay,
     )
@@ -831,13 +850,12 @@ def run_training(config: TrainConfig) -> dict:
             f"step_interval={config.ising_step_interval} "
             f"eta_initial={config.ising_eta} "
             f"eta_schedule={config.ising_eta_schedule} "
-            f"gamma_ignored={config.ising_gamma} "
+            f"gamma={config.ising_gamma} "
+            f"target_ema_decay={config.ising_target_ema_decay} "
+            f"stage_wise={config.ising_stage_wise} "
             f"ising_update_frequency={'every_batch' if not config.ising_step_interval or config.ising_step_interval <= 1 else 'interval'} "
-            f"target_domain={config.ising_target_domain} "
             f"force_scale_mode={config.ising_force_scale_mode} "
             "force_scale_formula=1/fan_in "
-            f"ignored_force_bound_coeff={config.ising_force_bound_coeff} "
-            f"ignored_force_target_bound={config.ising_force_target_bound} "
             f"diagnostics={config.ising_diagnostics} "
             f"diagnostics_interval={config.ising_diagnostics_interval} "
             f"int_mac_diagnostics={config.ising_int_mac_diagnostics} "
@@ -845,8 +863,7 @@ def run_training(config: TrainConfig) -> dict:
             f"int_mac_force_multiplier={config.ising_int_mac_force_multiplier} "
             f"int_mac_beta_multiplier={config.ising_int_mac_beta_multiplier} "
             f"coupling_quant={config.ising_coupling_quant_method}/"
-            f"{config.ising_coupling_quant_bits}bit/"
-            f"{config.ising_coupling_quant_target} "
+            f"{config.ising_coupling_quant_bits}bit "
             f"compute_profile={config.compute_profile} "
             f"compute_profile_scale_mode={config.compute_profile_scale_mode}"
         )
@@ -900,10 +917,7 @@ def run_training(config: TrainConfig) -> dict:
         total = 0
         processed_batches = 0
         ising_step_count = 0
-        ising_step_total_sec = 0.0
-        forward_total_sec = 0.0
-        backward_total_sec = 0.0
-        adam_step_total_sec = 0.0
+        phase_timer = _PhaseTimer(device)
         if compute_profiler is not None:
             compute_profiler.begin_epoch()
         current_lr = adam_optimizer.param_groups[0]["lr"]
@@ -923,18 +937,14 @@ def run_training(config: TrainConfig) -> dict:
 
             if compute_profiler is not None:
                 compute_profiler.begin_batch(batch_index)
-            _sync_if_cuda(device)
-            forward_start = time.perf_counter()
+            forward_token = phase_timer.start("forward")
             output = forward_model(data)
             loss = criterion(output, target)
-            _sync_if_cuda(device)
-            forward_total_sec += time.perf_counter() - forward_start
+            phase_timer.stop(forward_token)
 
-            _sync_if_cuda(device)
-            backward_start = time.perf_counter()
+            backward_token = phase_timer.start("backward")
             loss.backward()
-            _sync_if_cuda(device)
-            backward_total_sec += time.perf_counter() - backward_start
+            phase_timer.stop(backward_token)
             if compute_profiler is not None:
                 compute_profiler.end_batch()
 
@@ -951,11 +961,9 @@ def run_training(config: TrainConfig) -> dict:
             correct += predictions.eq(target.view_as(predictions)).sum().item()
             total += target.size(0)
 
-            _sync_if_cuda(device)
-            adam_step_start = time.perf_counter()
+            adam_token = phase_timer.start("adam")
             adam_optimizer.step()
-            _sync_if_cuda(device)
-            adam_step_total_sec += time.perf_counter() - adam_step_start
+            phase_timer.stop(adam_token)
             should_step_ising = (
                 ising_optimizer is not None
                 and (
@@ -965,11 +973,9 @@ def run_training(config: TrainConfig) -> dict:
                 )
             )
             if should_step_ising:
-                _sync_if_cuda(device)
-                ising_step_start = time.perf_counter()
+                ising_token = phase_timer.start("ising")
                 ising_optimizer.step()
-                _sync_if_cuda(device)
-                ising_step_total_sec += time.perf_counter() - ising_step_start
+                phase_timer.stop(ising_token)
                 ising_step_count += 1
             ema_update_step += 1
             _update_ema_model(ema_model, model, _compute_ema_decay(config.ema_decay, ema_update_step))
@@ -991,6 +997,11 @@ def run_training(config: TrainConfig) -> dict:
             adam_optimizer.param_groups[0]["lr"],
         )
 
+        phase_totals = phase_timer.resolve()
+        forward_total_sec = phase_totals.get("forward", 0.0)
+        backward_total_sec = phase_totals.get("backward", 0.0)
+        adam_step_total_sec = phase_totals.get("adam", 0.0)
+        ising_step_total_sec = phase_totals.get("ising", 0.0)
         avg_loss = total_loss / max(processed_batches, 1)
         raw_test_acc = evaluate_model(forward_model, test_loader, device, max_batches=config.max_test_batches)
         ema_test_acc = (
@@ -1036,6 +1047,11 @@ def run_training(config: TrainConfig) -> dict:
             current_ising_beta_init=current_ising_beta_init,
             current_ising_layer_force_scales=(
                 dict(ising_optimizer.layer_force_scales) if ising_optimizer is not None else None
+            ),
+            current_ising_state=(
+                ising_optimizer.state_summary()
+                if ising_optimizer is not None and hasattr(ising_optimizer, "state_summary")
+                else None
             ),
             current_ising_diagnostics=current_ising_diagnostics,
             current_ising_int_mac_diagnostics=current_ising_int_mac_diagnostics,

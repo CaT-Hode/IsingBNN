@@ -17,9 +17,8 @@ from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
 from data_pipeline import build_dataloaders
 from main import build_criterion, build_model
 from models.bnn import BinaryConv2d, BinaryLinear, configure_binary_layers_for_ising
-from solver.cuda_ising import PBitCUDAIsingMachine
 from solver.hybrid_optimizer import DynamicTargetQUBOOptimizer
-from solver.quantization import quantize_couplings
+from solver.quantization import SUPPORTED_AUGMENTED_METHODS, augment_couplings, quantize_augmented_couplings
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -135,11 +134,9 @@ def _build_runtime_j_aug(args: argparse.Namespace) -> dict:
         model,
         _NoOpIsingSolver(),
         eta=args.eta,
-        target_domain="binary_unscaled",
         force_scale_mode="theoretical_bound",
         coupling_quant_method=args.quant_method,
         coupling_quant_bits=args.bits,
-        coupling_quant_target=args.quant_target,
     )
 
     criterion = build_criterion()
@@ -160,7 +157,7 @@ def _build_runtime_j_aug(args: argparse.Namespace) -> dict:
     X = rec["X"]
     dZ = rec["dZ"]
     W_old = module.weight.detach()
-    Z_tilde = optimizer._binary_target(module, X, dZ, W_old)
+    Z_tilde = optimizer._binary_target(args.layer, module, X, dZ, W_old)
 
     if isinstance(module, BinaryConv2d):
         cout, cin_per_group, kernel_h, kernel_w = module.weight.shape
@@ -183,21 +180,13 @@ def _build_runtime_j_aug(args: argparse.Namespace) -> dict:
     J = optimizer._gram_matrix(X_mat)
     H = optimizer._qubo_bias(X_mat, Z_mat)
 
-    quant_stats = None
-    J_plot_source = J
-    H_plot_source = H
-    if args.quant_method != "none":
-        J_plot_source, H_plot_source, quant_stats = quantize_couplings(
-            J,
-            H,
-            method=args.quant_method,
-            bits=args.bits,
-            target=args.quant_target,
-        )
-
-    # Use the same augmentation routine consumed by the p-bit CUDA solver:
-    # J_aug = [[J with zero diagonal, h/2], [h^T/2, 0]].
-    j_aug = PBitCUDAIsingMachine._augment_couplings(J_plot_source, H_plot_source)
+    quantized = quantize_augmented_couplings(
+        augment_couplings(J, H),
+        method=args.quant_method,
+        bits=args.bits,
+    )
+    quant_stats = quantized.stats
+    j_aug = quantized.value
     channel = _pick_channel(j_aug, args.channel_select, args.channel)
     indices = _select_plot_indices(J.shape[0], args.crop, args.include_aux)
 
@@ -225,7 +214,6 @@ def _build_runtime_j_aug(args: argparse.Namespace) -> dict:
         "matrix_kind": "quantized_augmented" if args.quant_method != "none" else "fp32_runtime_augmented",
         "quant_method": args.quant_method,
         "bits": int(args.bits),
-        "quant_target": args.quant_target,
         "J_abs_max": float(J.detach().abs().max().cpu().item()),
         "H_abs_max": float(H.detach().abs().max().cpu().item()),
         "J_aug_abs_max": float(j_aug.detach().abs().max().cpu().item()),
@@ -259,7 +247,7 @@ def _write_csv_matrix(path: Path, matrix: np.ndarray, indices: Iterable[int] | N
 
 def _output_suffix(metadata: dict) -> str:
     if metadata["matrix_kind"] == "quantized_augmented":
-        return f"_{metadata['quant_method']}_{metadata['bits']}b_{metadata['quant_target']}"
+        return f"_{metadata['quant_method']}_{metadata['bits']}b"
     return ""
 
 
@@ -400,9 +388,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--channel-select", default="max_abs", choices=["first", "max_abs", "max_h"])
     parser.add_argument("--crop", type=int, default=40, help="Displayed dimension. If --include-aux, last slot is aux +1.")
     parser.add_argument("--include-aux", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--quant-method", default="none")
+    parser.add_argument("--quant-method", default="none", choices=SUPPORTED_AUGMENTED_METHODS)
     parser.add_argument("--bits", type=int, default=8)
-    parser.add_argument("--quant-target", default="both")
     parser.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
     parser.add_argument("--figure-stem", default="fig1_real_jaug_heatmap")
     parser.add_argument("--clean", action=argparse.BooleanOptionalAction, default=True,
