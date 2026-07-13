@@ -763,12 +763,13 @@ class DynamicTargetQUBOOptimizer:
             raise ValueError("cannot build convolutional QUBO from an empty batch")
         return gram_sum / row_count, -2.0 * (cross_sum / row_count).t()
 
-    def _apply_hamming_field(self, H, W_old_bin):
-        if self.gamma == 0.0:
-            return H, 0.0
-        h_rms = torch.sqrt(torch.mean(H.detach() * H.detach()) + 1e-12)
-        effective_gamma = self.gamma * h_rms
-        return H - effective_gamma * W_old_bin, float(effective_gamma.item())
+    def _apply_hamming_field(self, J, H, W_old_bin):
+        h_grad = H + 2.0 * (J @ W_old_bin.t()).t()
+        residual_rms = torch.sqrt(
+            h_grad.detach().float().square().mean(dim=1, keepdim=True)
+        )
+        effective_gamma = self.gamma * residual_rms
+        return H - effective_gamma.to(H.dtype) * W_old_bin, effective_gamma
 
     def _solve_ising_tensor(
         self,
@@ -861,9 +862,9 @@ class DynamicTargetQUBOOptimizer:
         int_mac_diagnostics=False,
     ):
         W_old_bin = self._sign_no_zero(W_old_flat)
-        H, effective_gamma = self._apply_hamming_field(H, W_old_bin)
+        H, effective_gamma = self._apply_hamming_field(J, H, W_old_bin)
         if layer_name is not None:
-            self.layer_effective_gammas[layer_name] = effective_gamma
+            self.layer_effective_gammas[layer_name] = self._rms_summary(effective_gamma)
         J_aug, int_meta = self._quantize_couplings(J, H, layer_name, int_mac_diagnostics=int_mac_diagnostics)
         fixed_spin = torch.ones(W_old_bin.shape[0], 1, dtype=W_old_bin.dtype, device=W_old_bin.device)
         initial_state_aug = torch.cat([W_old_bin, fixed_spin], dim=1)

@@ -315,7 +315,26 @@ def test_direct_binary_target_uses_unscaled_output_and_scaled_gradient():
     assert torch.allclose(solver.calls[0]["H"], expected_h)
 
 
-def test_hamming_trust_region_shifts_only_direct_qubo_bias():
+def test_hamming_field_uses_gradient_residual_per_channel():
+    optimizer = DynamicTargetQUBOOptimizer(
+        torch.nn.Sequential(),
+        _CaptureSolver(),
+        gamma=0.5,
+    )
+    J = torch.tensor([[2.0, 0.5], [0.5, 1.0]])
+    w_old = torch.tensor([[1.0, -1.0], [-1.0, -1.0]])
+    h_grad = torch.tensor([[3.0, 4.0], [0.0, 2.0]])
+    H = -2.0 * (J @ w_old.t()).t() + h_grad
+
+    actual, effective = optimizer._apply_hamming_field(J, H, w_old)
+
+    expected = 0.5 * torch.sqrt(h_grad.square().mean(dim=1, keepdim=True))
+    assert torch.allclose(effective, expected)
+    assert torch.allclose(actual, H - expected * w_old)
+
+
+@pytest.mark.parametrize("coupling_method", ["int_sym_augmented", "none"])
+def test_hamming_trust_region_sends_complete_augmented_couplings_to_solver(coupling_method):
     layer = BinaryLinear(2, 2, bias=False)
     with torch.no_grad():
         layer.weight.copy_(torch.tensor([[1.0, -1.0], [-1.0, 1.0]]))
@@ -323,25 +342,43 @@ def test_hamming_trust_region_shifts_only_direct_qubo_bias():
     layer.set_direct(True)
     X = torch.eye(2)
     dZ = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
-    calls = []
+    model = torch.nn.Sequential(layer)
+    solver = _CaptureSolver()
+    optimizer = DynamicTargetQUBOOptimizer(
+        model=model,
+        ising_solver=solver,
+        eta=0.5,
+        gamma=0.25,
+        target_step_rms_max=None,
+        force_scale_mode="none",
+        coupling_quant_method=coupling_method,
+        coupling_quant_bits=8,
+    )
+    optimizer.record = {"0": {"X": X, "Z": torch.empty_like(dZ), "dZ": dZ}}
 
-    for gamma in [0.0, 0.25]:
-        model = torch.nn.Sequential(layer)
-        solver = _CaptureSolver()
-        optimizer = DynamicTargetQUBOOptimizer(
-            model=model,
-            ising_solver=solver,
-            eta=0.5,
-            gamma=gamma,
-            force_scale_mode="none",
-        )
-        optimizer.record = {"0": {"X": X, "Z": torch.empty_like(dZ), "dZ": dZ}}
-        optimizer.step()
-        calls.append(solver.calls[0]["H"])
+    W_old_bin = optimizer._sign_no_zero(layer.weight.detach())
+    Z_tilde = optimizer._binary_target("0", layer, X, dZ, layer.weight.detach())
+    J = optimizer._gram_matrix(X)
+    H = optimizer._qubo_bias(X, Z_tilde)
+    h_grad = H + 2.0 * (J @ W_old_bin.t()).t()
+    effective_gamma = 0.25 * torch.sqrt(h_grad.square().mean(dim=1, keepdim=True))
+    expected_h = H - effective_gamma * W_old_bin
+    expected_aug = quantization.augment_couplings(J, expected_h)
+    expected_solver_input = quantization.quantize_augmented_couplings(
+        expected_aug,
+        method=coupling_method,
+        bits=8,
+    ).value
 
-    W_old_bin = torch.tensor([[1.0, -1.0], [-1.0, 1.0]])
-    effective_gamma = 0.25 * torch.sqrt(torch.mean(calls[0] * calls[0]))
-    assert torch.allclose(calls[1], calls[0] - effective_gamma * W_old_bin)
+    optimizer.step()
+
+    assert torch.allclose(solver.calls[0]["J_aug"], expected_solver_input)
+    summary = optimizer.state_summary()["effective_gamma"]["0"]
+    assert summary == pytest.approx({
+        "mean": effective_gamma.mean().item(),
+        "min": effective_gamma.min().item(),
+        "max": effective_gamma.max().item(),
+    })
 
 
 def test_per_channel_ema_rms_linear_and_conv_recurrence():
