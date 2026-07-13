@@ -156,6 +156,21 @@ def test_generic_hamming_or_flip_diagnostics_are_not_accepted_hamming(tmp_path):
     assert row["mean_spin_flip_rate"] == pytest.approx(0.03)
 
 
+def test_summary_exposes_accepted_hamming_independently_of_spin_flip_rate(tmp_path):
+    case = ExperimentCase("cifar10", 0.1, 0.0, "int_sym_augmented", 1, 2026)
+    history = _history((70.0,))
+    history[0]["ising_diagnostics"]["conv"] = {
+        "accepted_hamming_distance": 0.375,
+        "spin_flip_rate": 0.875,
+        "num_records": 1,
+    }
+
+    row = summarize_history(case, history, tmp_path / "history.json")
+
+    assert row["mean_hamming_distance"] == pytest.approx(0.375)
+    assert row["mean_spin_flip_rate"] == pytest.approx(0.875)
+
+
 def _result(quant_method, *, eta=0.1, gamma=0.0, seed=2026, auc=100.0, final=80.0, drop=2.0, tail=78.0):
     return {
         "dataset": "cifar10",

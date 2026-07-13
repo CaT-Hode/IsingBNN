@@ -255,6 +255,64 @@ class _CaptureSolver:
         return init_states.detach().clone()
 
 
+class _RecordingResultSolver:
+    def __init__(self, result):
+        self.result = result
+        self.last_diagnostics = {"spin_flip_rate": 0.875}
+
+    def solve_batch(self, J_aug, init_states=None, force_scale=1.0, diagnostics=False):
+        return self.result.detach().clone()
+
+
+def test_optimizer_records_accepted_solution_hamming_distance_once():
+    init_states = torch.tensor([
+        [1.0, -1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0, 1.0],
+    ])
+    accepted = torch.tensor([
+        [-1.0, 1.0, 1.0, -1.0],
+        [-1.0, -1.0, -1.0, 1.0],
+    ])
+    optimizer = DynamicTargetQUBOOptimizer(
+        model=torch.nn.Sequential(),
+        ising_solver=_RecordingResultSolver(accepted),
+        diagnostics=True,
+    )
+
+    optimizer._solve_ising_tensor(
+        torch.zeros(2, 5, 5),
+        init_states,
+        torch.device("cpu"),
+        layer_name="linear",
+        diagnostics=True,
+    )
+
+    diagnostics = optimizer.flush_diagnostics()["linear"]
+    assert diagnostics["accepted_hamming_distance"] == 3.0 / 8.0
+    assert diagnostics["num_records"] == 1
+
+
+def test_optimizer_records_zero_accepted_solution_hamming_distance():
+    init_states = torch.tensor([[1.0, -1.0, 1.0, -1.0]])
+    optimizer = DynamicTargetQUBOOptimizer(
+        model=torch.nn.Sequential(),
+        ising_solver=_RecordingResultSolver(init_states),
+        diagnostics=True,
+    )
+
+    optimizer._solve_ising_tensor(
+        torch.zeros(1, 5, 5),
+        init_states,
+        torch.device("cpu"),
+        layer_name="linear",
+        diagnostics=True,
+    )
+
+    diagnostics = optimizer.flush_diagnostics()["linear"]
+    assert diagnostics["accepted_hamming_distance"] == 0.0
+    assert diagnostics["num_records"] == 1
+
+
 def test_direct_binary_ising_step_writes_pure_spins():
     layer = BinaryLinear(2, 1, bias=False)
     layer.set_direct(True)

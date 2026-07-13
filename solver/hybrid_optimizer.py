@@ -792,7 +792,14 @@ class DynamicTargetQUBOOptimizer:
             kwargs["int_mac_diagnostics"] = True
             kwargs["int_mac_meta"] = int_mac_meta
         result = self.ising_solver.solve_batch(J_aug, **kwargs)
-        self._record_diagnostics(layer_name, getattr(self.ising_solver, "last_diagnostics", None))
+        diagnostic_payload = getattr(self.ising_solver, "last_diagnostics", None)
+        if diagnostics:
+            accepted_hamming_distance = (
+                result.to(device=init_states.device) != init_states
+            ).float().mean(dim=1).mean()
+            diagnostic_payload = dict(diagnostic_payload or {})
+            diagnostic_payload["accepted_hamming_distance"] = accepted_hamming_distance
+        self._record_diagnostics(layer_name, diagnostic_payload)
         self._record_int_mac_diagnostics(layer_name, getattr(self.ising_solver, "last_int_mac_diagnostics", None))
         return result.to(dtype=torch.float32, device=dev)
 
