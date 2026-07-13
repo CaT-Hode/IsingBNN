@@ -57,7 +57,11 @@ class DynamicTargetQUBOOptimizer:
         self.target_rms_floor = float(target_rms_floor)
         if not math.isfinite(self.target_rms_floor) or self.target_rms_floor < 0.0:
             raise ValueError("target_rms_floor must be finite and non-negative")
-        self.target_step_rms_max = target_step_rms_max
+        self.target_step_rms_max = None if target_step_rms_max is None else float(target_step_rms_max)
+        if self.target_step_rms_max is not None and (
+            not math.isfinite(self.target_step_rms_max) or self.target_step_rms_max <= 0.0
+        ):
+            raise ValueError("target_step_rms_max must be finite and positive, or None")
         self._target_second_moment = {}
         self._target_rms_diagnostics = {}
         self.stage_wise = bool(stage_wise)
@@ -122,12 +126,16 @@ class DynamicTargetQUBOOptimizer:
         target_rms_divisor = {}
         target_floor_hit_rate = {}
         target_normalized_rms = {}
+        target_step_rms_before = {}
         target_step_rms = {}
+        target_step_clip_rate = {}
         for layer_name, diagnostics in self._target_rms_diagnostics.items():
             target_rms_divisor[layer_name] = self._rms_summary(diagnostics["divisor"])
             target_floor_hit_rate[layer_name] = float(diagnostics["floor_hit_rate"])
             target_normalized_rms[layer_name] = self._rms_summary(diagnostics["normalized_rms"])
+            target_step_rms_before[layer_name] = self._rms_summary(diagnostics["target_step_rms_before"])
             target_step_rms[layer_name] = self._rms_summary(diagnostics["target_step_rms"])
+            target_step_clip_rate[layer_name] = float(diagnostics["target_step_clip_rate"])
         return {
             "active_stage": self.active_stage,
             "stage_names": list(self.stage_names),
@@ -137,7 +145,9 @@ class DynamicTargetQUBOOptimizer:
             "target_rms_divisor": target_rms_divisor,
             "target_floor_hit_rate": target_floor_hit_rate,
             "target_normalized_rms": target_normalized_rms,
+            "target_step_rms_before": target_step_rms_before,
             "target_step_rms": target_step_rms,
+            "target_step_clip_rate": target_step_clip_rate,
         }
 
     @staticmethod
@@ -604,18 +614,38 @@ class DynamicTargetQUBOOptimizer:
         divisor = self._update_target_rms(layer_name, module, grad_binary)
         normalized = self._normalize_target_gradient(grad_binary, divisor)
         target_step = self.eta * normalized
+        target_step, target_step_rms_before, target_step_rms = self._clip_channel_rms(
+            target_step, module, self.target_step_rms_max
+        )
 
         reduce_dims = self._target_reduce_dims(module)
         normalized_rms = torch.sqrt(
             normalized.detach().float().square().mean(dim=reduce_dims, keepdim=True)
         )
-        target_step_rms = torch.sqrt(
-            target_step.detach().float().square().mean(dim=reduce_dims, keepdim=True)
-        )
         diagnostics = self._target_rms_diagnostics[layer_name]
         diagnostics["normalized_rms"] = normalized_rms
+        diagnostics["target_step_rms_before"] = target_step_rms_before
         diagnostics["target_step_rms"] = target_step_rms
+        diagnostics["target_step_clip_rate"] = (
+            0.0
+            if self.target_step_rms_max is None
+            else (target_step_rms_before > self.target_step_rms_max).float().mean().item()
+        )
         return target_step
+
+    @staticmethod
+    def _clip_channel_rms(value, module, max_rms):
+        reduce_dims = DynamicTargetQUBOOptimizer._target_reduce_dims(module)
+        before = torch.sqrt(value.detach().float().square().mean(dim=reduce_dims, keepdim=True))
+        if max_rms is None:
+            return value, before, before
+        max_rms = float(max_rms)
+        if not math.isfinite(max_rms) or max_rms <= 0.0:
+            raise ValueError("max_rms must be finite and positive, or None")
+        scale = (max_rms / before.clamp_min(torch.finfo(before.dtype).tiny)).clamp_max(1.0)
+        clipped = value * scale.to(value.dtype)
+        after = torch.sqrt(clipped.detach().float().square().mean(dim=reduce_dims, keepdim=True))
+        return clipped, before, after
 
     @staticmethod
     def _normalize_target_gradient(grad_binary, divisor):
@@ -650,7 +680,9 @@ class DynamicTargetQUBOOptimizer:
             "divisor": divisor,
             "floor_hit_rate": (raw_rms < self.target_rms_floor).float().mean().item(),
             "normalized_rms": normalized_rms,
+            "target_step_rms_before": normalized_rms * abs(float(self.eta)),
             "target_step_rms": normalized_rms * abs(float(self.eta)),
+            "target_step_clip_rate": 0.0,
         }
         return divisor
 

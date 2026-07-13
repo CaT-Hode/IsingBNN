@@ -291,6 +291,7 @@ def test_direct_binary_target_uses_unscaled_output_and_scaled_gradient():
         ising_solver=solver,
         eta=0.5,
         gamma=0.0,
+        target_step_rms_max=None,
         force_scale_mode="none",
     )
     X = torch.eye(2)
@@ -428,6 +429,78 @@ def test_zero_target_rms_floor_keeps_zero_gradient_finite():
     summary = optimizer.state_summary()
     assert summary["target_normalized_rms"]["0"]["mean"] == pytest.approx(0.0)
     assert summary["target_step_rms"]["0"]["mean"] == pytest.approx(0.0)
+
+
+def test_target_step_clip_is_per_output_channel():
+    value = torch.tensor([[3.0, 0.1], [4.0, 0.1]])
+
+    clipped, before, after = DynamicTargetQUBOOptimizer._clip_channel_rms(
+        value, BinaryLinear(2, 2, bias=False), 1.0
+    )
+
+    assert before.flatten().tolist() == pytest.approx([3.5355339, 0.1])
+    assert after.flatten().tolist() == pytest.approx([1.0, 0.1])
+    assert clipped[:, 1].tolist() == pytest.approx(value[:, 1].tolist())
+
+
+def test_conv_target_step_clip_reduces_batch_and_spatial_dims():
+    value = torch.full((2, 3, 2, 2), 2.0)
+
+    clipped, _, after = DynamicTargetQUBOOptimizer._clip_channel_rms(
+        value, BinaryConv2d(3, 3, 1, bias=False), 0.25
+    )
+
+    assert torch.allclose(after, torch.full((1, 3, 1, 1), 0.25))
+    assert torch.allclose(clipped, torch.full_like(value, 0.25))
+
+
+def test_target_step_clip_none_disables_limiting():
+    value = torch.tensor([[3.0, 0.1], [4.0, 0.1]])
+
+    clipped, before, after = DynamicTargetQUBOOptimizer._clip_channel_rms(
+        value, BinaryLinear(2, 2, bias=False), None
+    )
+
+    assert torch.equal(clipped, value)
+    assert torch.equal(after, before)
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, float("inf"), float("nan")])
+def test_target_step_clip_rejects_invalid_numeric_limits(value):
+    with pytest.raises(ValueError):
+        DynamicTargetQUBOOptimizer._clip_channel_rms(
+            torch.ones(2, 1), BinaryLinear(1, 1, bias=False), value
+        )
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, float("inf"), float("nan")])
+def test_target_step_rms_max_rejects_invalid_values(value):
+    with pytest.raises(ValueError):
+        DynamicTargetQUBOOptimizer(
+            torch.nn.Sequential(),
+            _CaptureSolver(),
+            target_step_rms_max=value,
+        )
+
+
+def test_target_step_records_pre_post_clip_rms_and_channel_rate():
+    model = torch.nn.Sequential(BinaryLinear(2, 2, bias=False))
+    optimizer = DynamicTargetQUBOOptimizer(
+        model,
+        _CaptureSolver(),
+        eta=2.0,
+        target_ema_decay=0.0,
+        target_step_rms_max=0.25,
+    )
+    grad = torch.tensor([[3.0, 0.1], [4.0, 0.1]])
+
+    step = optimizer._target_step("0", model[0], grad)
+
+    summary = optimizer.state_summary()
+    assert summary["target_step_rms_before"]["0"]["mean"] == pytest.approx(2.0)
+    assert summary["target_step_rms"]["0"]["max"] == pytest.approx(0.25)
+    assert summary["target_step_clip_rate"]["0"] == pytest.approx(1.0)
+    assert torch.sqrt(step.square().mean(dim=0)).tolist() == pytest.approx([0.25, 0.25])
 
 
 def test_stage_wise_alternating_updates_one_top_level_stage_per_step():
