@@ -602,7 +602,7 @@ class DynamicTargetQUBOOptimizer:
 
     def _target_step(self, layer_name, module, grad_binary):
         divisor = self._update_target_rms(layer_name, module, grad_binary)
-        normalized = grad_binary / divisor
+        normalized = self._normalize_target_gradient(grad_binary, divisor)
         target_step = self.eta * normalized
 
         reduce_dims = self._target_reduce_dims(module)
@@ -616,6 +616,11 @@ class DynamicTargetQUBOOptimizer:
         diagnostics["normalized_rms"] = normalized_rms
         diagnostics["target_step_rms"] = target_step_rms
         return target_step
+
+    @staticmethod
+    def _normalize_target_gradient(grad_binary, divisor):
+        safe_divisor = divisor.masked_fill(divisor == 0, 1.0)
+        return grad_binary / safe_divisor
 
     @staticmethod
     def _target_reduce_dims(module):
@@ -637,7 +642,7 @@ class DynamicTargetQUBOOptimizer:
         self._target_second_moment[layer_name] = updated
         raw_rms = torch.sqrt(updated).to(dtype=grad_binary.dtype)
         divisor = raw_rms.clamp_min(self.target_rms_floor)
-        normalized = grad_binary / divisor
+        normalized = self._normalize_target_gradient(grad_binary, divisor)
         normalized_rms = torch.sqrt(
             normalized.detach().float().square().mean(dim=reduce_dims, keepdim=True)
         )

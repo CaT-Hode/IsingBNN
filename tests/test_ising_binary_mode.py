@@ -410,6 +410,26 @@ def test_target_rms_floor_rejects_invalid_values(value):
         )
 
 
+def test_zero_target_rms_floor_keeps_zero_gradient_finite():
+    model = torch.nn.Sequential(BinaryLinear(2, 1, bias=False))
+    optimizer = DynamicTargetQUBOOptimizer(
+        model,
+        _CaptureSolver(),
+        eta=0.1,
+        target_ema_decay=0.0,
+        target_rms_floor=0.0,
+        target_step_rms_max=None,
+    )
+    grad = torch.zeros(2, 1)
+
+    step = optimizer._target_step("0", model[0], grad)
+
+    assert torch.equal(step, torch.zeros_like(grad))
+    summary = optimizer.state_summary()
+    assert summary["target_normalized_rms"]["0"]["mean"] == pytest.approx(0.0)
+    assert summary["target_step_rms"]["0"]["mean"] == pytest.approx(0.0)
+
+
 def test_stage_wise_alternating_updates_one_top_level_stage_per_step():
     class ThreeStageModel(torch.nn.Module):
         def __init__(self):
