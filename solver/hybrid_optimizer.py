@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -30,6 +32,8 @@ class DynamicTargetQUBOOptimizer:
         eta=0.1,
         gamma=0.0,
         target_ema_decay=0.99,
+        target_rms_floor=1e-8,
+        target_step_rms_max=0.25,
         stage_wise=True,
         force_scale_mode="theoretical_bound",
         diagnostics=False,
@@ -50,7 +54,12 @@ class DynamicTargetQUBOOptimizer:
         self.target_ema_decay = float(target_ema_decay)
         if not 0.0 <= self.target_ema_decay < 1.0:
             raise ValueError("target_ema_decay must be in [0, 1)")
+        self.target_rms_floor = float(target_rms_floor)
+        if not math.isfinite(self.target_rms_floor) or self.target_rms_floor < 0.0:
+            raise ValueError("target_rms_floor must be finite and non-negative")
+        self.target_step_rms_max = target_step_rms_max
         self._target_second_moment = {}
+        self._target_rms_diagnostics = {}
         self.stage_wise = bool(stage_wise)
         self.force_scale_mode = force_scale_mode
         self.diagnostics = diagnostics
@@ -104,18 +113,40 @@ class DynamicTargetQUBOOptimizer:
     def state_summary(self):
         target_rms = {}
         for layer_name, second_moment in self._target_second_moment.items():
-            rms = torch.sqrt(second_moment.detach() + 1e-8)
+            rms = torch.sqrt(second_moment.detach())
             target_rms[layer_name] = {
                 "mean": float(rms.mean().item()),
                 "min": float(rms.min().item()),
                 "max": float(rms.max().item()),
             }
+        target_rms_divisor = {}
+        target_floor_hit_rate = {}
+        target_normalized_rms = {}
+        target_step_rms = {}
+        for layer_name, diagnostics in self._target_rms_diagnostics.items():
+            target_rms_divisor[layer_name] = self._rms_summary(diagnostics["divisor"])
+            target_floor_hit_rate[layer_name] = float(diagnostics["floor_hit_rate"])
+            target_normalized_rms[layer_name] = self._rms_summary(diagnostics["normalized_rms"])
+            target_step_rms[layer_name] = self._rms_summary(diagnostics["target_step_rms"])
         return {
             "active_stage": self.active_stage,
             "stage_names": list(self.stage_names),
             "stage_update_counts": dict(self.stage_update_counts),
             "effective_gamma": dict(self.layer_effective_gammas),
             "target_rms": target_rms,
+            "target_rms_divisor": target_rms_divisor,
+            "target_floor_hit_rate": target_floor_hit_rate,
+            "target_normalized_rms": target_normalized_rms,
+            "target_step_rms": target_step_rms,
+        }
+
+    @staticmethod
+    def _rms_summary(value):
+        value = value.detach()
+        return {
+            "mean": float(value.mean().item()),
+            "min": float(value.min().item()),
+            "max": float(value.max().item()),
         }
 
     def _get_forward_hook(self, name):
@@ -567,16 +598,35 @@ class DynamicTargetQUBOOptimizer:
         else:
             raise TypeError(f"Unsupported module type for binary target: {type(module)!r}")
 
-        grad_binary_norm = grad_binary / self._update_target_rms(layer_name, module, grad_binary)
-        return Z_binary - self.eta * grad_binary_norm
+        return Z_binary - self._target_step(layer_name, module, grad_binary)
+
+    def _target_step(self, layer_name, module, grad_binary):
+        divisor = self._update_target_rms(layer_name, module, grad_binary)
+        normalized = grad_binary / divisor
+        target_step = self.eta * normalized
+
+        reduce_dims = self._target_reduce_dims(module)
+        normalized_rms = torch.sqrt(
+            normalized.detach().float().square().mean(dim=reduce_dims, keepdim=True)
+        )
+        target_step_rms = torch.sqrt(
+            target_step.detach().float().square().mean(dim=reduce_dims, keepdim=True)
+        )
+        diagnostics = self._target_rms_diagnostics[layer_name]
+        diagnostics["normalized_rms"] = normalized_rms
+        diagnostics["target_step_rms"] = target_step_rms
+        return target_step
+
+    @staticmethod
+    def _target_reduce_dims(module):
+        if isinstance(module, BinaryLinear):
+            return (0,)
+        if isinstance(module, BinaryConv2d):
+            return (0, 2, 3)
+        raise TypeError(f"Unsupported module type for target RMS: {type(module)!r}")
 
     def _update_target_rms(self, layer_name, module, grad_binary):
-        if isinstance(module, BinaryLinear):
-            reduce_dims = (0,)
-        elif isinstance(module, BinaryConv2d):
-            reduce_dims = (0, 2, 3)
-        else:
-            raise TypeError(f"Unsupported module type for target RMS: {type(module)!r}")
+        reduce_dims = self._target_reduce_dims(module)
 
         second_moment = grad_binary.detach().float().square().mean(dim=reduce_dims, keepdim=True)
         previous = self._target_second_moment.get(layer_name)
@@ -585,7 +635,19 @@ class DynamicTargetQUBOOptimizer:
         else:
             updated = previous.mul(self.target_ema_decay).add(second_moment, alpha=1.0 - self.target_ema_decay)
         self._target_second_moment[layer_name] = updated
-        return torch.sqrt(updated + 1e-8).to(dtype=grad_binary.dtype)
+        raw_rms = torch.sqrt(updated).to(dtype=grad_binary.dtype)
+        divisor = raw_rms.clamp_min(self.target_rms_floor)
+        normalized = grad_binary / divisor
+        normalized_rms = torch.sqrt(
+            normalized.detach().float().square().mean(dim=reduce_dims, keepdim=True)
+        )
+        self._target_rms_diagnostics[layer_name] = {
+            "divisor": divisor,
+            "floor_hit_rate": (raw_rms < self.target_rms_floor).float().mean().item(),
+            "normalized_rms": normalized_rms,
+            "target_step_rms": normalized_rms * abs(float(self.eta)),
+        }
+        return divisor
 
     @staticmethod
     def _fan_in(module) -> int:

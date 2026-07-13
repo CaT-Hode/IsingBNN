@@ -381,6 +381,35 @@ def test_per_channel_ema_rms_linear_and_conv_recurrence():
     assert torch.allclose(conv_rms, expected_conv)
 
 
+def test_target_rms_floor_is_in_rms_domain():
+    model = torch.nn.Sequential(BinaryLinear(2, 1, bias=False))
+    optimizer = DynamicTargetQUBOOptimizer(
+        model,
+        _CaptureSolver(),
+        eta=0.1,
+        target_ema_decay=0.0,
+        target_rms_floor=1e-8,
+        target_step_rms_max=None,
+    )
+    grad = torch.tensor([[1e-7], [3e-7]])
+
+    step = optimizer._target_step("0", model[0], grad)
+
+    raw_rms = torch.sqrt(grad.square().mean(dim=0, keepdim=True))
+    assert torch.allclose(step, 0.1 * grad / raw_rms)
+    assert optimizer.state_summary()["target_floor_hit_rate"]["0"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("value", [-1.0, float("nan")])
+def test_target_rms_floor_rejects_invalid_values(value):
+    with pytest.raises(ValueError):
+        DynamicTargetQUBOOptimizer(
+            torch.nn.Sequential(),
+            _CaptureSolver(),
+            target_rms_floor=value,
+        )
+
+
 def test_stage_wise_alternating_updates_one_top_level_stage_per_step():
     class ThreeStageModel(torch.nn.Module):
         def __init__(self):
