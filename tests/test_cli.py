@@ -13,6 +13,7 @@ import training
 from main import _train_config_from_namespace, build_parser
 from training import (
     TrainConfig,
+    _epoch_history,
     _resolve_ising_beta_init,
     alias_checkpoint_paths,
     default_best_checkpoint_path,
@@ -121,6 +122,67 @@ def test_cli_exposes_modernized_ising_controls_and_rejects_split_quantization():
 
     with pytest.raises(SystemExit):
         parser.parse_args(["train", "--ising_coupling_quant_target", "J_only"])
+
+
+def test_cli_parses_a2_scale_controls():
+    args = build_parser().parse_args(
+        [
+            "train",
+            "--mode",
+            "ising",
+            "--dataset",
+            "mnist",
+            "--ising_target_rms_floor",
+            "1e-9",
+            "--ising_target_step_rms_max",
+            "0.15",
+        ]
+    )
+    config = _train_config_from_namespace(args)
+
+    assert config.ising_target_rms_floor == pytest.approx(1e-9)
+    assert config.ising_target_step_rms_max == pytest.approx(0.15)
+
+
+def test_a2_scale_controls_and_gamma_scale_mode_are_recorded_in_history():
+    config = TrainConfig(
+        mode="ising",
+        ising_target_rms_floor=1e-9,
+        ising_target_step_rms_max=0.15,
+    )
+
+    history = _epoch_history(
+        epoch=1,
+        avg_loss=0.5,
+        raw_test_acc=90.0,
+        ema_test_acc=None,
+        best_test_acc=90.0,
+        current_lr=1e-3,
+        current_ising_eta=0.2,
+        current_ising_beta_init=0.1,
+        current_ising_layer_force_scales=None,
+        current_ising_state=None,
+        current_ising_diagnostics=None,
+        current_ising_int_mac_diagnostics=None,
+        current_ising_quantization_stats=None,
+        current_ising_compute_stats=None,
+        compute_profile_summary=None,
+        config=config,
+        compile_active=False,
+        train_batches_per_epoch=1,
+        measured_train_batches=1,
+        epoch_duration_sec=1.0,
+        forward_total_sec=0.1,
+        backward_total_sec=0.2,
+        adam_step_total_sec=0.1,
+        ising_step_count=1,
+        ising_step_total_sec=0.5,
+        device=torch.device("cpu"),
+    )
+
+    assert history["ising_target_rms_floor"] == pytest.approx(1e-9)
+    assert history["ising_target_step_rms_max"] == pytest.approx(0.15)
+    assert history["ising_gamma_scale_mode"] == "residual_rms"
 
 
 def test_phase_timer_accumulates_cpu_time_without_device_synchronization(monkeypatch):

@@ -237,6 +237,8 @@ class TrainConfig:
     ising_eta: float = 0.4
     ising_gamma: float = 0.0
     ising_target_ema_decay: float = 0.99
+    ising_target_rms_floor: float = 1e-8
+    ising_target_step_rms_max: float | None = 0.25
     ising_stage_wise: bool = True
     ising_eta_schedule: str = "lr_ratio"
     ising_force_scale_mode: str = "theoretical_bound"
@@ -619,7 +621,10 @@ def _epoch_history(
         "ising_eta": current_ising_eta,
         "ising_eta_schedule": config.ising_eta_schedule if config.mode == "ising" else None,
         "ising_gamma": config.ising_gamma if config.mode == "ising" else None,
+        "ising_gamma_scale_mode": "residual_rms" if config.mode == "ising" else None,
         "ising_target_ema_decay": config.ising_target_ema_decay if config.mode == "ising" else None,
+        "ising_target_rms_floor": config.ising_target_rms_floor if config.mode == "ising" else None,
+        "ising_target_step_rms_max": config.ising_target_step_rms_max if config.mode == "ising" else None,
         "ising_stage_wise": config.ising_stage_wise if config.mode == "ising" else None,
         "ising_beta_init_current": current_ising_beta_init,
         "ising_beta_init_schedule": config.ising_beta_init_schedule if config.mode == "ising" else None,
@@ -757,6 +762,8 @@ def run_training(config: TrainConfig) -> dict:
         ising_eta=config.ising_eta,
         ising_gamma=config.ising_gamma,
         ising_target_ema_decay=config.ising_target_ema_decay,
+        ising_target_rms_floor=config.ising_target_rms_floor,
+        ising_target_step_rms_max=config.ising_target_step_rms_max,
         ising_stage_wise=config.ising_stage_wise,
         ising_force_scale_mode=config.ising_force_scale_mode,
         ising_diagnostics=config.ising_diagnostics,
@@ -851,7 +858,10 @@ def run_training(config: TrainConfig) -> dict:
             f"eta_initial={config.ising_eta} "
             f"eta_schedule={config.ising_eta_schedule} "
             f"gamma={config.ising_gamma} "
+            "gamma_scale_mode=residual_rms "
             f"target_ema_decay={config.ising_target_ema_decay} "
+            f"target_rms_floor={config.ising_target_rms_floor} "
+            f"target_step_rms_max={config.ising_target_step_rms_max} "
             f"stage_wise={config.ising_stage_wise} "
             f"ising_update_frequency={'every_batch' if not config.ising_step_interval or config.ising_step_interval <= 1 else 'interval'} "
             f"force_scale_mode={config.ising_force_scale_mode} "

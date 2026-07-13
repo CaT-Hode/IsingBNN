@@ -131,6 +131,8 @@ def build_optimizers(
     ising_eta: float,
     ising_gamma: float = 0.0,
     ising_target_ema_decay: float = 0.99,
+    ising_target_rms_floor: float = 1e-8,
+    ising_target_step_rms_max: float | None = 0.25,
     ising_stage_wise: bool = True,
     ising_update_mode: str = "probabilistic",
     ising_force_scale_mode: str = "theoretical_bound",
@@ -165,6 +167,8 @@ def build_optimizers(
             eta=ising_eta,
             gamma=ising_gamma,
             target_ema_decay=ising_target_ema_decay,
+            target_rms_floor=ising_target_rms_floor,
+            target_step_rms_max=ising_target_step_rms_max,
             stage_wise=ising_stage_wise,
             force_scale_mode=ising_force_scale_mode,
             diagnostics=ising_diagnostics,
@@ -273,6 +277,8 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ising_eta", type=float, default=argparse.SUPPRESS, help="Target propagation learning rate.")
     parser.add_argument("--ising_gamma", type=float, default=argparse.SUPPRESS, help="Layer-normalized Hamming trust-region strength.")
     parser.add_argument("--ising_target_ema_decay", type=float, default=argparse.SUPPRESS, help="Per-output-channel target-gradient EMA decay.")
+    parser.add_argument("--ising_target_rms_floor", type=float, default=argparse.SUPPRESS, help="Minimum per-output-channel target-gradient RMS divisor.")
+    parser.add_argument("--ising_target_step_rms_max", type=float, default=argparse.SUPPRESS, help="Maximum per-output-channel target-step RMS.")
     parser.add_argument("--ising_stage_wise", action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS, help="Alternate Ising updates across top-level binary stages.")
     parser.add_argument("--ising_eta_schedule", type=str, default=argparse.SUPPRESS, choices=["legacy_decay", "constant", "lr_ratio"], help="Schedule for Ising eta.")
     parser.add_argument("--ising_force_scale_mode", type=str, default=argparse.SUPPRESS, choices=["theoretical_bound", "none", "batch_rms"], help="Force scaling mode applied inside the p-bit tanh.")
