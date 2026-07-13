@@ -89,6 +89,19 @@ the actual gradient residual and supports different output-channel scales.
 The modified `H_prox` is folded into the complete fixed-spin `J_aug` before a
 single whole-matrix quantization call. No J/H split quantization API is added.
 
+## Unquantized Reference
+
+Every decision-bearing A2 experiment includes a matched
+`coupling_quant_method="none"` reference alongside the hardware-target
+`int_sym_augmented/8-bit` case. Both cases still construct the same complete
+fixed-spin `J_aug`; the reference bypasses only the numeric quantization step.
+All other settings, seeds, data order, eta, gamma, stage schedule, and pSA
+dynamics remain matched.
+
+The unquantized case is a software upper-bound/reference, not a hardware
+deployment claim. Reports must present the paired INT8-minus-unquantized delta
+so target-update improvements are not confused with quantization loss.
+
 ## Diagnostics
 
 The optimizer state and optional epoch diagnostics will expose:
@@ -131,6 +144,7 @@ Run CIFAR-10 for 20 epochs and seeds 2026, 2027, and 2028 with:
 gamma = 0
 eta in {0.05, 0.10, 0.25}
 stage_wise = true
+quantization in {none, int_sym_augmented/8-bit}
 ```
 
 Select using accuracy AUC first, then final accuracy, max late drop, worst-seed
@@ -143,6 +157,7 @@ Fix the selected eta and run:
 
 ```text
 gamma in {0.02, 0.05, 0.10}
+quantization in {none, int_sym_augmented/8-bit}
 ```
 
 Include the Phase-1 `gamma=0` result as the control. The selected A2 setting must
@@ -152,7 +167,8 @@ improve stability without materially reducing AUC/final accuracy.
 
 Run the selected A2 setting for 50 epochs and three seeds on MNIST and CIFAR-10.
 Compare against the saved classic, all-layer Ising, and current modernized
-formal50 results. Do not overwrite prior outputs.
+formal50 results. Include matched unquantized and INT8 A2 cases. Do not
+overwrite prior outputs.
 
 ## Success Criteria
 
