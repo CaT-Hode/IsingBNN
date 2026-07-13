@@ -9,9 +9,11 @@ import tools.ising_accuracy_a2_experiments as experiments
 from tools.ising_accuracy_a2_experiments import (
     ExperimentCase,
     _load_complete_history,
+    _validate_output_dir,
     build_cases,
     build_config,
     build_paired_deltas,
+    load_auto_selection,
     select_eta,
     select_gamma,
     summarize_history,
@@ -227,14 +229,88 @@ def test_eta_selection_rejects_missing_or_nonfinite_flip_rate_when_hamming_is_un
         select_eta([invalid])
 
 
+def test_eta_selection_does_not_let_incomplete_high_scoring_configuration_beat_full_cohort():
+    rows = []
+    for seed in (2026, 2027, 2028):
+        rows.extend(
+            [
+                _result("none", eta=0.05, seed=seed, auc=100.0, final=80.0),
+                _result("int_sym_augmented", eta=0.05, seed=seed, auc=100.0, final=80.0),
+                _result("none", eta=0.25, seed=seed, auc=99.0, final=79.0),
+                _result("int_sym_augmented", eta=0.25, seed=seed, auc=99.0, final=79.0),
+            ]
+        )
+    rows.extend(
+        [
+            _result("none", eta=0.1, seed=2026, auc=999.0, final=99.0),
+            _result("int_sym_augmented", eta=0.1, seed=2026, auc=999.0, final=99.0),
+        ]
+    )
+
+    selection = select_eta(rows)
+
+    assert selection["selected_eta"] == pytest.approx(0.05)
+    assert {entry["eta"] for entry in selection["ranking"]} == {0.05, 0.25}
+
+
+def test_eta_selection_rejects_duplicate_rows_in_an_apparently_full_cohort():
+    rows = []
+    for eta, auc in ((0.05, 100.0), (0.1, 99.0)):
+        for seed in (2026, 2027, 2028):
+            for quant in ("none", "int_sym_augmented"):
+                rows.append(_result(quant, eta=eta, seed=seed, auc=auc, final=80.0))
+    rows.append(_result("int_sym_augmented", eta=0.05, seed=2026, auc=999.0, final=99.0))
+
+    selection = select_eta(rows)
+
+    assert selection["selected_eta"] == pytest.approx(0.1)
+
+
+def test_gamma_selection_requires_identical_full_cohort_to_gamma_zero():
+    rows = []
+    for seed in (2026, 2027, 2028):
+        for quant in ("none", "int_sym_augmented"):
+            rows.append(_result(quant, gamma=0.0, seed=seed, auc=100.0, final=80.0, drop=4.0, tail=75.0))
+            rows.append(_result(quant, gamma=0.05, seed=seed, auc=99.5, final=79.8, drop=3.0, tail=76.0))
+    for quant in ("none", "int_sym_augmented"):
+        rows.append(_result(quant, gamma=0.02, seed=2026, auc=110.0, final=90.0, drop=1.0, tail=85.0))
+
+    selection = select_gamma(rows, selected_eta=0.1)
+
+    assert selection["selected_gamma"] == pytest.approx(0.05)
+    incomplete = next(entry for entry in selection["evidence"] if entry["gamma"] == pytest.approx(0.02))
+    assert incomplete["qualifies"] is False
+    assert incomplete["cohort_complete"] is False
+
+
+def test_gamma_selection_rejects_same_size_but_mismatched_seed_cohort():
+    rows = []
+    for seed in (2026, 2027, 2028):
+        for quant in ("none", "int_sym_augmented"):
+            rows.append(_result(quant, gamma=0.0, seed=seed, auc=100.0, final=80.0, drop=4.0, tail=75.0))
+    for seed in (2026, 2029, 2030):
+        for quant in ("none", "int_sym_augmented"):
+            rows.append(_result(quant, gamma=0.02, seed=seed, auc=100.0, final=80.0, drop=2.0, tail=77.0))
+
+    selection = select_gamma(rows, selected_eta=0.1)
+
+    assert selection["selected_gamma"] == pytest.approx(0.0)
+    candidate = next(entry for entry in selection["evidence"] if entry["gamma"] == pytest.approx(0.02))
+    assert candidate["cohort_complete"] is False
+
+
 def test_gamma_selection_applies_stability_and_non_regression_gate():
     rows = []
     for seed in (2026, 2027):
         rows.extend(
             [
+                _result("none", gamma=0.0, seed=seed, auc=100.0, final=80.0, drop=4.0, tail=75.0),
                 _result("int_sym_augmented", gamma=0.0, seed=seed, auc=100.0, final=80.0, drop=4.0, tail=75.0),
+                _result("none", gamma=0.02, seed=seed, auc=99.2, final=79.6, drop=3.0, tail=76.0),
                 _result("int_sym_augmented", gamma=0.02, seed=seed, auc=99.2, final=79.6, drop=3.0, tail=76.0),
+                _result("none", gamma=0.05, seed=seed, auc=98.0, final=80.2, drop=2.0, tail=77.0),
                 _result("int_sym_augmented", gamma=0.05, seed=seed, auc=98.0, final=80.2, drop=2.0, tail=77.0),
+                _result("none", gamma=0.10, seed=seed, auc=100.1, final=80.1, drop=4.0, tail=76.0),
                 _result("int_sym_augmented", gamma=0.10, seed=seed, auc=100.1, final=80.1, drop=4.0, tail=76.0),
             ]
         )
@@ -253,7 +329,9 @@ def test_gamma_selection_applies_stability_and_non_regression_gate():
 
 def test_gamma_selection_falls_back_to_zero_and_selection_json_is_stable(tmp_path):
     rows = [
+        _result("none", gamma=0.0, auc=100.0, final=80.0, drop=2.0, tail=78.0),
         _result("int_sym_augmented", gamma=0.0, auc=100.0, final=80.0, drop=2.0, tail=78.0),
+        _result("none", gamma=0.02, auc=100.0, final=80.0, drop=3.0, tail=77.0),
         _result("int_sym_augmented", gamma=0.02, auc=100.0, final=80.0, drop=3.0, tail=77.0),
     ]
 
@@ -296,3 +374,121 @@ def test_resume_rejects_non_exact_epoch_sequences(tmp_path):
     path.write_text(json.dumps([{"epoch": 1}, {"epoch": 3}]), encoding="utf-8")
 
     assert _load_complete_history(path, 2) is None
+
+
+@pytest.mark.parametrize(
+    "output_dir",
+    [
+        Path(r"D:\Study\Computer Science\Ising\TrainingAccelerate\outputs\modernized_ising_comparison\formal50"),
+        Path(r"D:\Study\Computer Science\Ising\TrainingAccelerate\outputs\modernized_ising_comparison\formal50\nested"),
+    ],
+)
+def test_protected_formal50_output_tree_is_rejected_before_writes(output_dir):
+    with pytest.raises(ValueError, match="immutable.*formal50"):
+        _validate_output_dir(output_dir)
+
+
+def test_selection_writer_rejects_protected_tree_before_creating_files(tmp_path, monkeypatch):
+    protected = tmp_path / "formal50"
+    output_dir = protected / "nested"
+    monkeypatch.setattr(experiments, "PROTECTED_FORMAL50_OUTPUT", protected)
+
+    with pytest.raises(ValueError, match="immutable.*formal50"):
+        write_selection(output_dir, {"phase": "eta", "selected_eta": 0.1})
+
+    assert not output_dir.exists()
+
+
+@pytest.mark.parametrize("invalid", [True, float("nan"), float("inf"), float("-inf")])
+def test_auto_selection_rejects_boolean_and_nonfinite_selected_values(tmp_path, invalid):
+    (tmp_path / "selection.json").write_text(
+        json.dumps(
+            {
+                "phase": "eta",
+                "selection_basis": "deployable_int8_only",
+                "selected_eta": invalid,
+                "ranking": [{"eta": invalid}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="finite numeric selected_eta"):
+        load_auto_selection(tmp_path, expected_phase="eta")
+
+
+def test_auto_selection_rejects_wrong_phase_or_eta_evidence_provenance(tmp_path):
+    path = tmp_path / "selection.json"
+    path.write_text(
+        json.dumps(
+            {
+                "phase": "gamma",
+                "selection_basis": "deployable_int8_stability_non_regression_gate",
+                "selected_eta": 0.1,
+                "selected_gamma": 0.02,
+                "evidence": [{"eta": 0.1, "gamma": 0.02, "qualifies": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="expected eta.*gamma"):
+        load_auto_selection(tmp_path, expected_phase="eta")
+
+    path.write_text(
+        json.dumps(
+            {
+                "phase": "eta",
+                "selection_basis": "deployable_int8_only",
+                "selected_eta": 0.1,
+                "ranking": [{"eta": 0.25}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="selected_eta.*ranking"):
+        load_auto_selection(tmp_path, expected_phase="eta")
+
+
+def test_gamma_auto_selection_validates_eta_and_gamma_against_evidence(tmp_path):
+    (tmp_path / "selection.json").write_text(
+        json.dumps(
+            {
+                "phase": "gamma",
+                "selection_basis": "deployable_int8_stability_non_regression_gate",
+                "selected_eta": 0.1,
+                "selected_gamma": 0.02,
+                "fallback_to_zero": False,
+                "evidence": [{"eta": 0.25, "gamma": 0.02, "qualifies": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="selected_eta.*evidence"):
+        load_auto_selection(tmp_path, expected_phase="gamma")
+
+
+def test_write_selection_uses_sibling_atomic_replace_and_cleans_temp_on_failure(tmp_path, monkeypatch):
+    replaced = []
+    original_replace = experiments.os.replace
+
+    def spy_replace(source, target):
+        replaced.append((Path(source), Path(target)))
+        original_replace(source, target)
+
+    monkeypatch.setattr(experiments.os, "replace", spy_replace)
+    path = write_selection(tmp_path, {"phase": "eta", "selected_eta": 0.1})
+
+    assert path.exists()
+    assert len(replaced) == 1
+    assert replaced[0][0].parent == tmp_path
+    assert replaced[0][1] == path
+
+    def fail_replace(source, target):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(experiments.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        write_selection(tmp_path, {"phase": "eta", "selected_eta": 0.25})
+    assert json.loads(path.read_text(encoding="utf-8"))["selected_eta"] == pytest.approx(0.1)
+    assert not list(tmp_path.glob("*.tmp"))

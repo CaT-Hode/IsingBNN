@@ -4,7 +4,9 @@ import argparse
 import csv
 import json
 import math
+import os
 import statistics
+import tempfile
 import traceback
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -15,6 +17,7 @@ from training import TrainConfig, run_training
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT = PROJECT_ROOT / "outputs" / "ising_accuracy_a2"
+PROTECTED_FORMAL50_OUTPUT = PROJECT_ROOT / "outputs" / "modernized_ising_comparison" / "formal50"
 QUANT_METHODS = ("none", "int_sym_augmented")
 ETA_VALUES = (0.05, 0.10, 0.25)
 GAMMA_VALUES = (0.0, 0.02, 0.05, 0.10)
@@ -42,6 +45,64 @@ GAMMA_GATE_THRESHOLDS = {
     "requires_mean_late_drop_improvement": True,
     "requires_mean_worst_tail5_improvement": True,
 }
+
+
+def _validate_output_dir(output_dir: Path) -> Path:
+    resolved = Path(output_dir).resolve()
+    protected = PROTECTED_FORMAL50_OUTPUT.resolve()
+    if resolved == protected or protected in resolved.parents:
+        raise ValueError(f"output_dir is inside immutable modernized formal50 output tree: {resolved}")
+    return resolved
+
+
+def load_auto_selection(selection_input: Path, *, expected_phase: str) -> dict:
+    selection = _load_selection(selection_input)
+    actual_phase = selection.get("phase")
+    expected_basis = {
+        "eta": "deployable_int8_only",
+        "gamma": "deployable_int8_stability_non_regression_gate",
+    }.get(expected_phase)
+    if expected_basis is None:
+        raise ValueError(f"Unsupported auto-selection phase: {expected_phase}")
+    if actual_phase != expected_phase:
+        raise ValueError(f"Auto selection expected {expected_phase} phase, found {actual_phase}")
+    if selection.get("selection_basis") != expected_basis:
+        raise ValueError(f"Auto selection has invalid {expected_phase} provenance")
+
+    selected_eta = _require_finite_selection_number(selection, "selected_eta")
+    if expected_phase == "eta":
+        ranking = selection.get("ranking")
+        if not isinstance(ranking, list) or not ranking or not isinstance(ranking[0], Mapping):
+            raise ValueError("Eta selection requires non-empty ranking evidence")
+        evidence_eta = _require_finite_selection_number(ranking[0], "eta")
+        if evidence_eta != selected_eta:
+            raise ValueError("selected_eta is inconsistent with eta ranking evidence")
+        return selection
+
+    selected_gamma = _require_finite_selection_number(selection, "selected_gamma")
+    evidence = selection.get("evidence")
+    if not isinstance(evidence, list) or not evidence or not all(isinstance(item, Mapping) for item in evidence):
+        raise ValueError("Gamma selection requires non-empty evidence")
+    evidence_etas = {_require_finite_selection_number(item, "eta") for item in evidence}
+    if evidence_etas != {selected_eta}:
+        raise ValueError("selected_eta is inconsistent with gamma evidence")
+    matching = [item for item in evidence if _require_finite_selection_number(item, "gamma") == selected_gamma]
+    fallback = selection.get("fallback_to_zero")
+    if not isinstance(fallback, bool):
+        raise ValueError("Gamma selection requires boolean fallback_to_zero provenance")
+    if fallback:
+        if selected_gamma != 0.0 or not matching:
+            raise ValueError("Gamma fallback selection is inconsistent with evidence")
+    elif not any(item.get("qualifies") is True for item in matching):
+        raise ValueError("selected_gamma is inconsistent with qualifying gamma evidence")
+    return selection
+
+
+def _require_finite_selection_number(payload: Mapping, key: str) -> float:
+    value = payload.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"Auto selection requires finite numeric {key}")
+    return float(value)
 
 
 def _number_token(value: float) -> str:
@@ -291,6 +352,7 @@ def run_case(
     max_train_batches: int | None = None,
     max_test_batches: int | None = None,
 ) -> dict:
+    output_dir = _validate_output_dir(output_dir)
     config = build_config(
         case,
         output_dir,
@@ -353,10 +415,34 @@ def _deployable_rows(rows: Sequence[Mapping]) -> list[Mapping]:
     return deployable
 
 
+def _cohort(rows: Iterable[Mapping]) -> set[tuple[str, int]]:
+    return {(str(row["dataset"]), int(row["seed"])) for row in rows}
+
+
+def _has_exact_cohort(rows: Sequence[Mapping], expected: set[tuple[str, int]]) -> bool:
+    return len(rows) == len(expected) and _cohort(rows) == expected
+
+
+def _configuration_rows(rows: Sequence[Mapping], parameter: str) -> dict[tuple[float, str], list[Mapping]]:
+    grouped: dict[tuple[float, str], list[Mapping]] = {}
+    for row in rows:
+        grouped.setdefault((float(row[parameter]), str(row["quant_method"])), []).append(row)
+    return grouped
+
+
 def select_eta(rows: Sequence[Mapping]) -> dict:
+    expected_cohort = _cohort(rows)
+    raw_grouped = _configuration_rows(rows, "eta")
     grouped: dict[float, list[Mapping]] = {}
     for row in _deployable_rows(rows):
         grouped.setdefault(float(row["eta"]), []).append(row)
+    grouped = {
+        eta: group
+        for eta, group in grouped.items()
+        if _has_exact_cohort(group, expected_cohort)
+        and _has_exact_cohort(raw_grouped.get((eta, "none"), ()), expected_cohort)
+        and _has_exact_cohort(raw_grouped.get((eta, "int_sym_augmented"), ()), expected_cohort)
+    }
     if not grouped:
         raise ValueError("No finite, non-frozen deployable INT8 eta cases")
     ranking = []
@@ -398,6 +484,7 @@ def select_eta(rows: Sequence[Mapping]) -> dict:
 
 
 def select_gamma(rows: Sequence[Mapping], *, selected_eta: float) -> dict:
+    raw_grouped = _configuration_rows(rows, "gamma")
     grouped: dict[float, list[Mapping]] = {}
     for row in _deployable_rows(rows):
         grouped.setdefault(float(row["gamma"]), []).append(row)
@@ -405,6 +492,14 @@ def select_gamma(rows: Sequence[Mapping], *, selected_eta: float) -> dict:
         raise ValueError("Gamma selection requires deployable INT8 gamma=0 control rows")
     evidence = []
     control = grouped[0.0]
+    control_cohort = _cohort(control)
+    if (
+        not control_cohort
+        or not _has_exact_cohort(control, control_cohort)
+        or not _has_exact_cohort(raw_grouped.get((0.0, "none"), ()), control_cohort)
+        or not _has_exact_cohort(raw_grouped.get((0.0, "int_sym_augmented"), ()), control_cohort)
+    ):
+        raise ValueError("Gamma zero control requires identical complete none and INT8 cohorts")
     control_auc = _group_mean(control, "accuracy_auc")
     control_final = _group_mean(control, "final_test_acc")
     control_drop = _group_mean(control, "max_second_half_drop_pp")
@@ -417,8 +512,14 @@ def select_gamma(rows: Sequence[Mapping], *, selected_eta: float) -> dict:
         mean_tail = _group_mean(group, "worst_tail5_test_acc")
         relative_auc_loss = (control_auc - mean_auc) / abs(control_auc) if control_auc else math.inf
         final_loss = control_final - mean_final
+        cohort_complete = (
+            _has_exact_cohort(group, control_cohort)
+            and _has_exact_cohort(raw_grouped.get((gamma, "none"), ()), control_cohort)
+            and _has_exact_cohort(raw_grouped.get((gamma, "int_sym_augmented"), ()), control_cohort)
+        )
         qualifies = (
             gamma > 0.0
+            and cohort_complete
             and mean_drop < control_drop
             and mean_tail > control_tail
             and relative_auc_loss <= GAMMA_GATE_THRESHOLDS["max_relative_mean_auc_loss"]
@@ -427,7 +528,10 @@ def select_gamma(rows: Sequence[Mapping], *, selected_eta: float) -> dict:
         evidence.append(
             {
                 "gamma": gamma,
+                "eta": float(selected_eta),
                 "n": len(group),
+                "cohort_complete": cohort_complete,
+                "cohort": [{"dataset": dataset, "seed": seed} for dataset, seed in sorted(_cohort(group))],
                 "mean_accuracy_auc": mean_auc,
                 "mean_final_test_acc": mean_final,
                 "mean_max_second_half_drop_pp": mean_drop,
@@ -469,10 +573,21 @@ def select_gamma(rows: Sequence[Mapping], *, selected_eta: float) -> dict:
 
 
 def write_selection(output_dir: Path, selection: Mapping) -> Path:
-    output_dir = Path(output_dir)
+    output_dir = _validate_output_dir(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / "selection.json"
-    path.write_text(json.dumps(selection, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    descriptor, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=output_dir)
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(selection, handle, indent=2, sort_keys=True, allow_nan=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
     return path
 
 
@@ -490,7 +605,7 @@ def _write_csv(path: Path, rows: Sequence[Mapping]) -> None:
 
 
 def write_results(output_dir: Path, cases: Sequence[ExperimentCase], rows: Sequence[Mapping], failures: Sequence[Mapping]) -> None:
-    output_dir = Path(output_dir)
+    output_dir = _validate_output_dir(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest = [asdict(case) | {"name": case.name} for case in cases]
     (output_dir / "run_manifest.json").write_text(
@@ -516,20 +631,30 @@ def _load_selection(selection_input: Path) -> dict:
     return selection
 
 
-def _resolve_selection(value: str | None, key: str, selection_input: Path | None) -> float | None:
+def _resolve_selection(
+    value: str | None,
+    key: str,
+    selection_input: Path | None,
+    *,
+    expected_phase: str | None = None,
+    auto_selection: Mapping | None = None,
+) -> float | None:
     if value is None:
         return None
     if value != "auto":
         try:
-            return float(value)
+            resolved = float(value)
         except ValueError as exc:
             raise ValueError(f"{key} must be numeric or auto") from exc
+        if not math.isfinite(resolved):
+            raise ValueError(f"{key} must be finite")
+        return resolved
     if selection_input is None:
         raise ValueError(f"{key}=auto requires --selection-input")
-    selection = _load_selection(selection_input)
-    if key not in selection or not isinstance(selection[key], (int, float)):
-        raise ValueError(f"Prior selection does not contain numeric {key}")
-    return float(selection[key])
+    if expected_phase is None:
+        raise ValueError(f"{key}=auto is not valid for this phase")
+    selection = auto_selection or load_auto_selection(selection_input, expected_phase=expected_phase)
+    return _require_finite_selection_number(selection, key)
 
 
 def _selection_for_phase(phase: str, rows: Sequence[Mapping], selected_eta: float | None) -> dict | None:
@@ -558,8 +683,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        selected_eta = _resolve_selection(args.selected_eta, "selected_eta", args.selection_input)
-        selected_gamma = _resolve_selection(args.selected_gamma, "selected_gamma", args.selection_input)
+        args.output_dir = _validate_output_dir(args.output_dir)
+        auto_requested = args.selected_eta == "auto" or args.selected_gamma == "auto"
+        auto_phase = "eta" if args.phase == "gamma" else "gamma" if args.phase == "formal" else None
+        if auto_requested and auto_phase is None:
+            raise ValueError("auto selection is only valid for gamma and formal phases")
+        auto_selection = (
+            load_auto_selection(args.selection_input, expected_phase=auto_phase)
+            if auto_requested and args.selection_input is not None and auto_phase is not None
+            else None
+        )
+        selected_eta = _resolve_selection(
+            args.selected_eta,
+            "selected_eta",
+            args.selection_input,
+            expected_phase=auto_phase,
+            auto_selection=auto_selection,
+        )
+        selected_gamma = _resolve_selection(
+            args.selected_gamma,
+            "selected_gamma",
+            args.selection_input,
+            expected_phase=auto_phase,
+            auto_selection=auto_selection,
+        )
+        if auto_selection is not None and args.phase == "formal":
+            source_eta = _require_finite_selection_number(auto_selection, "selected_eta")
+            source_gamma = _require_finite_selection_number(auto_selection, "selected_gamma")
+            if selected_eta is not None and selected_eta != source_eta:
+                raise ValueError("selected_eta is inconsistent with auto-selection source")
+            if selected_gamma is not None and selected_gamma != source_gamma:
+                raise ValueError("selected_gamma is inconsistent with auto-selection source")
         cases = build_cases(
             args.phase,
             tuple(args.datasets),
