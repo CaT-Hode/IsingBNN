@@ -67,9 +67,9 @@ The model has eight binary 3×3 convolutions instead of eighteen. Its binary-wei
 =269{,}568.
 \]
 
-The current BResNet20 has 267,264 binary convolution weights, so the selected model differs by about +0.86%. FP32 stem, shortcuts, and head keep total model parameters well inside the ±20% envelope.
+The current BResNet20 has 267,264 binary convolution weights, so the selected model differs by about +0.86%. Including stem, shortcuts, normalization, activation, and head parameters, the selected model has 284,464 parameters versus 275,776 for BResNet20, a +3.15% change inside the ±20% envelope.
 
-The maximum convolution fan-in rises from 576 to 1,008. Therefore, the largest shared QUBO matrix grows from `577×577` to `1009×1009` after fixed-spin augmentation. The design accepts this per-layer cost in exchange for 56% fewer binary layers, but records logical `J_aug` size and solver timing explicitly.
+The maximum convolution fan-in rises from 576 to 1,008. The current solver materializes one complete matrix per output channel, so the largest batched tensor is `[112, 1009, 1009]`, or 114,025,072 elements. This is 434.97 MiB at FP32 runtime or 108.74 MiB as logical INT8 storage. The current largest tensor is `[64, 577, 577]`, or 21,307,456 elements, making the new largest tensor 5.35× larger by element count. Whole-matrix fake quantization also creates temporary floating-point and integer tensors. The design accepts this per-layer cost in exchange for 56% fewer binary layers, but Phase 0 must record peak allocated/reserved CUDA memory and reject the architecture before longer experiments if it OOMs or exceeds 90% of total device memory.
 
 The existing `layer1`, `layer2`, and `layer3` names are preserved so stage-wise scheduling requires no architecture-specific special case.
 
@@ -136,19 +136,19 @@ Expose only the controls required by the study:
 - `ising_accumulator_mu`: finite, non-negative; initial study values `{0.125, 0.25, 0.5}`.
 - `ising_accumulator_deadzone`: finite in `[0, 1)`; study default `0.25`.
 
-The optimizer stores accumulator tensors as `torch.int8`, validates their shapes against each binary weight tensor, and serializes them through `state_dict()`/`load_state_dict()` so interrupted experiments resume exactly.
+The optimizer stores accumulator tensors as `torch.int8`, validates their shapes against each binary weight tensor, and serializes them through `state_dict()`/`load_state_dict()`. Exact resume also includes target second moments, current eta, absolute beta-schedule position, stage index/counts, diagnostic step indices, and configuration values that affect the trajectory.
 
 ## Proposal-Radius And Sweep Controls
 
 The pSA kernel remains unchanged in kind: every sweep generates all p-bit proposals in parallel and applies a probabilistic parallel mask. The study varies:
 
-- `update_prob ∈ {0.15, 0.30, 0.50, 0.75}`;
+- `update_prob ∈ {0.25, 0.30, 0.50, 0.75}`;
 - low-cost `sweeps ∈ {4, 8}`;
 - one gated high-budget `sweeps=100` reference.
 
 The 100-sweep case is not part of a full Cartesian grid. It uses the selected `update_prob` and accumulator coefficient so it can answer whether insufficient search budget, rather than the surrogate, limits accuracy.
 
-Accepted Hamming in the range 0.5%–5% is an exploratory operating window, not an acceptance criterion by itself. Accuracy AUC, final accuracy, tail risk, energy improvement, and current/next-batch loss deltas control selection.
+The minimum probability is 0.25 because the preserved solver requires `sweeps >= ceil(1/update_prob)` and the initial radius screen uses four sweeps. Accepted Hamming in the range 0.5%–5% is an exploratory operating window, not an acceptance criterion by itself. Accuracy AUC, final accuracy, tail risk, energy improvement, and current/next-batch loss deltas control selection.
 
 ## Diagnostics
 
@@ -167,7 +167,14 @@ Add per-layer and aggregate diagnostics:
 - complete `J_aug` elements, logical bytes, quantized element operations, and solver time;
 - time normalized per sweep.
 
-Current-batch and next-batch loss diagnostics must be opt-in and sampled at a configurable interval because an additional evaluation forward pass can materially increase training time. They are enabled in smoke and screening, then sampled sparsely in longer phases.
+Current-batch and next-batch loss diagnostics are active-stage aggregates, with the sign defined as `post-Ising loss - pre-Ising loss`; negative values indicate improvement. They must not mutate BN statistics, consume dropout randomness, or advance the data iterator:
+
+1. after AdamW and before Ising, snapshot training flags and CPU/CUDA/Python/NumPy RNG, switch the model to evaluation mode, and compute pre-Ising loss under `inference_mode()` on the current batch;
+2. restore flags/RNG, perform the Ising update, then repeat the isolated evaluation to obtain current-batch post-Ising loss;
+3. retain only the old/new binary tensors for the changed active stage;
+4. when the next normal training batch is fetched, evaluate it once with the new tensors and once with the old tensors under the same isolated evaluation procedure, restore the new tensors, and continue normal training without an extra iterator advance.
+
+The loss diagnostic is opt-in and sampled every 50 Ising steps in Phase 2/3, with interval 1 in smoke. A gate that uses next-batch loss requires at least 20 matched observations per case. Cases with fewer observations may still report accuracy but cannot pass a loss-based high-sweep advancement gate.
 
 ## Experiment Workflow
 
@@ -181,24 +188,24 @@ Run shallow-wide Classic, no-accumulator Ising, and accumulator Ising for two ep
 
 Using seed 2026:
 
-1. hold `mu=0.25`, `sweeps=4`, and test four update probabilities;
+1. hold `mu=0.25`, `sweeps=4`, and test update probabilities `{0.25,0.30,0.50,0.75}`;
 2. run `sweeps=8` for the two best update probabilities;
 3. test `mu={0.125,0.5}` at the current best radius/budget;
 4. run a matched no-accumulator low-sweep control;
 5. run accumulator and no-accumulator `sweeps=100` references at the selected update probability.
 
-This is a sequential screen, not a pre-expanded Cartesian matrix. Each selection writes validated provenance before the next subphase starts.
+This is a sequential screen, not a pre-expanded Cartesian matrix. It produces exactly eleven cases: four radius cases, two eight-sweep cases, two alternate-mu cases, one matched no-accumulator low-sweep control, and two 100-sweep references. Each selection writes validated provenance before the next subphase starts.
 
 ### Phase 2: Twenty-epoch, three-seed confirmation
 
-Run seeds 2026–2028 for:
+Run seeds 2026–2028 for exactly twelve cases:
 
 1. shallow-wide Classic;
 2. shallow-wide no-accumulator INT8 at the selected low sweep count;
 3. the best shallow-wide accumulator INT8 low-sweep configuration;
 4. the matched accumulator INT8 100-sweep reference.
 
-Select the deployable low-sweep configuration using mean AUC, final accuracy, gap versus matched Classic, late-drop, worst-tail accuracy, and solver diagnostics. The 100-sweep result is reported as a search-budget ceiling and does not automatically win the deployable ranking.
+Select the deployable low-sweep configuration using the deterministic rules below. The 100-sweep result is reported as a search-budget ceiling and does not automatically win the deployable ranking.
 
 ### Phase 3: Fifty-epoch formal confirmation
 
@@ -213,9 +220,26 @@ Advance the accumulator 100-sweep configuration to formal50 only if Phase 2 sati
 
 - mean AUC improves by at least 1% versus the matched best 4/8-sweep configuration;
 - mean final accuracy improves by at least 1 pp;
-- accepted Hamming and next-batch loss both improve without a material final-accuracy regression.
+- mean accepted Hamming is at least `max(1.25×Hamming_low, Hamming_low+0.001)` in normalized units, mean next-batch loss delta is at least 0.005 lower and no greater than zero, and mean final accuracy regresses by no more than 0.5 pp, with at least 20 matched loss observations per case.
 
-If advanced, add one 100-sweep INT8 case per seed, for fifteen formal cases. Otherwise preserve the Phase 2 result as a negative high-budget reference.
+The AUC threshold is relative: `(AUC_100 - AUC_low) / AUC_low >= 0.01`. If advanced, add one 100-sweep INT8 case per seed, for fifteen formal cases. Otherwise preserve the Phase 2 result as a negative high-budget reference.
+
+## Frozen Training Controls And Deterministic Selection
+
+All comparisons freeze the inherited A2 CIFAR-10 controls unless the case name explicitly varies one of them:
+
+- batch size 256 and 195 training batches per full epoch;
+- base learning rate 0.01 with cosine annealing;
+- `eta=0.1` with LR-ratio schedule;
+- residual-scaled `gamma=0.1`;
+- target EMA decay 0.99, RMS floor `1e-8`, and target-step RMS cap 0.25;
+- pSA beta `1.0→10.0` with cosine sweep schedule and constant epoch schedule;
+- probabilistic update mode, stage-wise scheduling, and theoretical `1/fan_in` force scaling;
+- weight decay `1e-4`, label smoothing 0, identical data augmentation, and seeds 2026–2028.
+
+Phase 1 excludes non-finite, incomplete, frozen, or provenance-invalid cases, then ranks candidates lexicographically by accuracy AUC descending, final accuracy descending, worst-tail accuracy descending, late-drop ascending, mean next-batch loss delta ascending when sufficiently sampled, Ising time ascending, update probability ascending, sweeps ascending, and mu ascending. “Two best” and “current best” always refer to this ordering.
+
+Phase 2 ranks only complete deployable low-sweep INT8 cohorts lexicographically by mean final accuracy descending, matched Ising–Classic gap ascending, mean AUC descending, mean worst-tail accuracy descending, mean late-drop ascending, mean next-batch loss delta ascending when sufficiently sampled, sweeps ascending, update probability ascending, and mu ascending. All floating ties use exact unrounded values before the final numeric tie-breaks.
 
 ## Selection And Success Rules
 
@@ -237,7 +261,11 @@ Any non-finite result, incomplete seed/variant cohort, frozen diagnostic path, u
 
 ## State, Resume, And Failure Handling
 
-- Checkpoints include model, AdamW, scheduler, stage index/counts, accumulator tensors, and all accumulator hyperparameters.
+- `epochs` is a total target epoch, not an additional-epochs count. Resume from epoch `e` runs absolute epochs `e+1...epochs`, and all LR/eta/beta schedules use that absolute position.
+- At every completed epoch, atomically replace the latest checkpoint after the history/status files are durable.
+- Checkpoints include model, best model, AdamW, LR scheduler, EMA state when enabled, full Ising optimizer state, target second moments, current eta, absolute beta schedule position, stage index/counts, accumulator tensors, diagnostic indices, and all accumulator hyperparameters.
+- Checkpoints include Python, NumPy, Torch CPU, every CUDA-device RNG state, dataloader generator/sampler state, and the next absolute epoch.
+- A fingerprint covers architecture, dataset/data transforms, batch/drop policy, optimizer and scheduler controls, all Ising/quantization/accumulator controls, diagnostics sampling, seed, and total target epochs. Resume rejects a trajectory-affecting mismatch.
 - Loading rejects missing or shape-incompatible accumulator state when a case declares `bits=4`.
 - Selection files are written atomically after exact cohort validation.
 - Prior phase selections are invalidated if source rows or configuration fingerprints change.
@@ -271,12 +299,13 @@ Use test-first development for every behavior change.
 
 - Optimizer state round-trips accumulator values, stage index, and counts.
 - Resume with mismatched architecture or accumulator shape fails clearly.
-- Interrupted and uninterrupted short runs are numerically identical under fixed seeds.
+- Interrupted and uninterrupted short runs are numerically identical under fixed seeds, including model, AdamW, scheduler, accumulator, target EMA, stage, history, and RNG state.
 
 ### Runner tests
 
-- Sequential Phase 1 case construction produces only the intended cases.
-- Phase 2 contains exact matched Classic/no-acc/accumulator/100-sweep cohorts.
+- Phase 0 contains exactly three Classic/no-accumulator/accumulator smoke cases.
+- Sequential Phase 1 case construction produces exactly eleven intended cases.
+- Phase 2 contains exactly twelve matched Classic/no-acc/accumulator/100-sweep cases.
 - Phase 3 contains twelve base rows and fifteen only when the high-sweep gate passes.
 - Selection uses deployable INT8 rows and rejects incomplete or non-finite cohorts.
 - Immutable output trees are rejected before writes.
