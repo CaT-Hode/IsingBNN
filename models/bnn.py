@@ -589,3 +589,28 @@ class BResNet20(nn.Module):
         x = self.flatten(x)
         x = self.fc(x)
         return x
+
+
+class CIFARShallowWideBNN(nn.Module):
+    def __init__(self, num_classes=10):
+        super().__init__()
+        self.in_channels = 32
+        self.conv1 = QuantizeINT8Conv2d(3, 32, kernel_size=3, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(32)
+        self.layer1 = self._make_layer(32, blocks=2, stride=1)
+        self.layer2 = self._make_layer(64, blocks=1, stride=2)
+        self.layer3 = self._make_layer(112, blocks=1, stride=2)
+        self.pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.flatten = nn.Flatten()
+        self.fc = nn.Linear(112, num_classes, bias=False)
+
+    def _make_layer(self, out_channels, blocks, stride):
+        layers = [BNextBlock(self.in_channels, out_channels, stride)]
+        self.in_channels = out_channels
+        layers.extend(BNextBlock(out_channels, out_channels, 1) for _ in range(1, blocks))
+        return nn.Sequential(*layers)
+
+    def forward(self, x):
+        x = self.bn1(self.conv1(x))
+        x = self.layer3(self.layer2(self.layer1(x)))
+        return self.fc(self.flatten(self.pool(x)))

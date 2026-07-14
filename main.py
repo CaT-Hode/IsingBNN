@@ -10,6 +10,7 @@ import torch.optim as optim
 
 from models.bnn import (
     BResNet20,
+    CIFARShallowWideBNN,
     MNISTSimpleNoRes3Conv,
     MNISTTinyCNN,
     configure_binary_layers_for_ising,
@@ -35,7 +36,7 @@ BASE_LR = {
     "cifar10": 0.005,
 }
 
-MODEL_VARIANTS = ["mnist_tiny_cnn", "mnist_simple_nores_3conv", "bresnet20"]
+MODEL_VARIANTS = ["mnist_tiny_cnn", "mnist_simple_nores_3conv", "bresnet20", "cifar_shallow_wide"]
 _CIFAR10_BRESNET20_ALIASES = {"mnist_tiny_cnn", "bresnet20", "cifar_bresnet20"}
 
 
@@ -88,6 +89,8 @@ def resolve_model_variant(dataset: str, model_variant: str) -> str:
     if dataset == "cifar10":
         if model_variant in _CIFAR10_BRESNET20_ALIASES:
             return "bresnet20"
+        if model_variant == "cifar_shallow_wide":
+            return model_variant
         raise ValueError(f"Unsupported CIFAR-10 model_variant: {model_variant}")
     raise AssertionError(f"Unhandled dataset: {dataset}")
 
@@ -109,7 +112,11 @@ def build_model(
             return MNISTSimpleNoRes3Conv(num_classes=10, stem_dropout=stem_dropout, head_dropout=head_dropout).to(device)
         raise ValueError(f"Unsupported MNIST model_variant: {model_variant}")
     if dataset == "cifar10":
-        return BResNet20(num_classes=10).to(device)
+        if model_variant == "bresnet20":
+            return BResNet20(num_classes=10).to(device)
+        if model_variant == "cifar_shallow_wide":
+            return CIFARShallowWideBNN(num_classes=10).to(device)
+        raise ValueError(f"Unsupported CIFAR-10 model_variant: {model_variant}")
     raise AssertionError(f"Unhandled dataset: {dataset}")
 
 

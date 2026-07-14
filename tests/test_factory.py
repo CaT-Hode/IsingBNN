@@ -62,6 +62,27 @@ def test_cifar10_default_variant_resolves_to_bresnet20():
     assert type(model).__name__ == "BResNet20"
 
 
+def test_cifar_shallow_wide_shape_depth_and_parameter_budget():
+    model = build_model(
+        "cifar10", torch.device("cpu"), model_variant="cifar_shallow_wide"
+    )
+    binary_convs = [m for m in model.modules() if isinstance(m, BinaryConv2d)]
+    binary_weights = sum(m.weight.numel() for m in binary_convs)
+    total_parameters = sum(p.numel() for p in model.parameters())
+
+    assert model(torch.randn(2, 3, 32, 32)).shape == (2, 10)
+    assert len(binary_convs) == 8
+    assert binary_weights == 269_568
+    assert total_parameters == 284_464
+    assert 0.8 * 275_776 <= total_parameters <= 1.2 * 275_776
+    assert all(hasattr(model, name) for name in ("layer1", "layer2", "layer3"))
+
+
+def test_cifar_default_and_shallow_wide_resolution_are_distinct():
+    assert resolve_model_variant("cifar10", "mnist_tiny_cnn") == "bresnet20"
+    assert resolve_model_variant("cifar10", "cifar_shallow_wide") == "cifar_shallow_wide"
+
+
 def test_simple_nores_mnist_variant_shape_and_binary_layer_count():
     model = build_model("mnist", torch.device("cpu"), model_variant="mnist_simple_nores_3conv")
     binary_layers = [module for module in model.modules() if isinstance(module, (BinaryConv2d, BinaryLinear))]
