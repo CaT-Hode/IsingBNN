@@ -1,4 +1,6 @@
+import copy
 import math
+from collections.abc import Mapping
 
 import torch
 import torch.nn.functional as F
@@ -51,6 +53,7 @@ class DynamicTargetQUBOOptimizer:
         self.model = model
         self.ising_solver = ising_solver
         self.eta = eta
+        self.schedule_epoch = 0
         self.gamma = float(0.0 if gamma is None else gamma)
         if self.gamma < 0.0:
             raise ValueError("gamma must be non-negative")
@@ -123,6 +126,300 @@ class DynamicTargetQUBOOptimizer:
     @property
     def active_stage(self):
         return self.stage_names[self._stage_index]
+
+    def _state_controls(self):
+        return {
+            "gamma": self.gamma,
+            "target_ema_decay": self.target_ema_decay,
+            "target_rms_floor": self.target_rms_floor,
+            "target_step_rms_max": self.target_step_rms_max,
+            "stage_wise": self.stage_wise,
+            "force_scale_mode": self.force_scale_mode,
+            "coupling_quant_method": self.coupling_quant_method,
+            "coupling_quant_bits": self.coupling_quant_bits,
+            "accumulator_bits": self.accumulator_bits,
+            "accumulator_mu": self.accumulator_mu,
+            "accumulator_deadzone": self.accumulator_deadzone,
+        }
+
+    def state_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": 1,
+            "controls": self._state_controls(),
+            "trajectory": {
+                "eta": self.eta,
+                "schedule_epoch": self.schedule_epoch,
+                "stage_index": self._stage_index,
+                "stage_update_counts": dict(self.stage_update_counts),
+                "diagnostic_step_index": self._diagnostic_step_index,
+                "int_mac_step_index": self._int_mac_step_index,
+            },
+            "target_second_moment": {
+                name: value.detach().clone()
+                for name, value in self._target_second_moment.items()
+            },
+            "accumulators": {
+                name: value.detach().clone()
+                for name, value in self._accumulators.items()
+            },
+            "layer_force_scales": copy.deepcopy(self.layer_force_scales),
+            "layer_effective_gammas": copy.deepcopy(self.layer_effective_gammas),
+            "solver": {
+                "num_sweeps": self.ising_solver.num_sweeps,
+                "beta_init": self.ising_solver.beta_init,
+                "beta_final": self.ising_solver.beta_final,
+                "beta_schedule": self.ising_solver.beta_schedule,
+                "update_prob": self.ising_solver.update_prob,
+                "update_mode": self.ising_solver.update_mode,
+            },
+        }
+
+    @staticmethod
+    def _require_state_mapping(value, label):
+        if not isinstance(value, Mapping):
+            raise ValueError(f"{label} must be a mapping")
+        return value
+
+    @staticmethod
+    def _require_state_keys(value, expected_keys, label):
+        actual_keys = set(value)
+        expected_keys = set(expected_keys)
+        if actual_keys != expected_keys:
+            missing = sorted(expected_keys - actual_keys)
+            unexpected = sorted(actual_keys - expected_keys)
+            raise ValueError(
+                f"invalid {label} keys: missing={missing}, unexpected={unexpected}"
+            )
+
+    @staticmethod
+    def _require_non_negative_state_index(value, label):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"{label} must be a non-negative integer")
+        return value
+
+    @staticmethod
+    def _target_second_moment_shape(module):
+        if isinstance(module, BinaryLinear):
+            return (1, module.out_features)
+        if isinstance(module, BinaryConv2d):
+            return (1, module.out_channels, 1, 1)
+        raise TypeError(f"Unsupported binary module type: {type(module)!r}")
+
+    @staticmethod
+    def _accumulator_shape(module):
+        return (module.weight.shape[0], module.weight[0].numel())
+
+    def _validate_layer_tensor_state(
+        self,
+        values,
+        binary_layers,
+        *,
+        label,
+        expected_dtype,
+        shape_for_module,
+    ):
+        values = self._require_state_mapping(values, label)
+        restored = {}
+        for layer_name, value in values.items():
+            if layer_name not in binary_layers:
+                raise ValueError(f"unknown {label} layer name: {layer_name!r}")
+            if not isinstance(value, torch.Tensor):
+                raise ValueError(f"{label} for {layer_name!r} must be a tensor")
+            if value.dtype != expected_dtype:
+                raise ValueError(
+                    f"{label} dtype for {layer_name!r} must be {expected_dtype}, got {value.dtype}"
+                )
+            expected_shape = tuple(shape_for_module(binary_layers[layer_name]))
+            if tuple(value.shape) != expected_shape:
+                raise ValueError(
+                    f"{label} shape for {layer_name!r} must be {expected_shape}, got {tuple(value.shape)}"
+                )
+            restored[layer_name] = value.detach().clone().to(
+                device=binary_layers[layer_name].weight.device
+            )
+        return restored
+
+    @staticmethod
+    def _validate_layer_summary_state(values, binary_layers, label):
+        values = DynamicTargetQUBOOptimizer._require_state_mapping(values, label)
+        for layer_name, summary in values.items():
+            if layer_name not in binary_layers:
+                raise ValueError(f"unknown {label} layer name: {layer_name!r}")
+            if not isinstance(summary, Mapping):
+                raise ValueError(f"{label} for {layer_name!r} must be a mapping")
+        return copy.deepcopy(dict(values))
+
+    @staticmethod
+    def _validate_solver_state(solver_state):
+        DynamicTargetQUBOOptimizer._require_state_keys(
+            solver_state,
+            {
+                "num_sweeps",
+                "beta_init",
+                "beta_final",
+                "beta_schedule",
+                "update_prob",
+                "update_mode",
+            },
+            "solver",
+        )
+        num_sweeps = solver_state["num_sweeps"]
+        if (
+            isinstance(num_sweeps, bool)
+            or not isinstance(num_sweeps, int)
+            or num_sweeps <= 0
+        ):
+            raise ValueError("solver num_sweeps must be a positive integer")
+        for name in ("beta_init", "beta_final", "update_prob"):
+            value = solver_state[name]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise ValueError(f"solver {name} must be finite")
+        if solver_state["beta_schedule"] not in {"linear", "cosine"}:
+            raise ValueError(
+                f"unsupported solver beta_schedule: {solver_state['beta_schedule']!r}"
+            )
+        if solver_state["update_mode"] not in {"probabilistic", "even_odd", "checkerboard"}:
+            raise ValueError(
+                f"unsupported solver update_mode: {solver_state['update_mode']!r}"
+            )
+        update_prob = float(solver_state["update_prob"])
+        if solver_state["update_mode"] == "probabilistic" and not 0.0 < update_prob <= 1.0:
+            raise ValueError("solver update_prob must be in (0, 1]")
+        minimum_sweeps = (
+            math.ceil(1.0 / update_prob)
+            if solver_state["update_mode"] == "probabilistic"
+            else 2
+        )
+        if num_sweeps < minimum_sweeps:
+            raise ValueError(
+                f"solver num_sweeps={num_sweeps} is too low; minimum is {minimum_sweeps}"
+            )
+        return dict(solver_state)
+
+    def load_state_dict(self, state) -> None:
+        state = self._require_state_mapping(state, "optimizer state")
+        self._require_state_keys(
+            state,
+            {
+                "schema_version",
+                "controls",
+                "trajectory",
+                "target_second_moment",
+                "accumulators",
+                "layer_force_scales",
+                "layer_effective_gammas",
+                "solver",
+            },
+            "optimizer state",
+        )
+        if state["schema_version"] != 1:
+            raise ValueError(
+                f"unsupported optimizer state schema_version: {state['schema_version']!r}"
+            )
+
+        controls = self._require_state_mapping(state["controls"], "controls")
+        expected_controls = self._state_controls()
+        self._require_state_keys(controls, expected_controls, "controls")
+        for name, expected in expected_controls.items():
+            actual = controls[name]
+            if type(actual) is not type(expected) or actual != expected:
+                raise ValueError(
+                    f"optimizer control mismatch for {name}: checkpoint={actual!r}, current={expected!r}"
+                )
+
+        trajectory = self._require_state_mapping(state["trajectory"], "trajectory")
+        self._require_state_keys(
+            trajectory,
+            {
+                "eta",
+                "schedule_epoch",
+                "stage_index",
+                "stage_update_counts",
+                "diagnostic_step_index",
+                "int_mac_step_index",
+            },
+            "trajectory",
+        )
+        eta = trajectory["eta"]
+        if isinstance(eta, bool) or not isinstance(eta, (int, float)) or not math.isfinite(eta):
+            raise ValueError("trajectory eta must be finite")
+        schedule_epoch = self._require_non_negative_state_index(
+            trajectory["schedule_epoch"], "schedule_epoch"
+        )
+        stage_index = self._require_non_negative_state_index(
+            trajectory["stage_index"], "stage_index"
+        )
+        if stage_index >= len(self.stage_names):
+            raise ValueError(
+                f"stage_index {stage_index} is out of range for {len(self.stage_names)} stages"
+            )
+        stage_update_counts = self._require_state_mapping(
+            trajectory["stage_update_counts"], "stage_update_counts"
+        )
+        self._require_state_keys(
+            stage_update_counts, self.stage_names, "stage_update_counts"
+        )
+        validated_stage_counts = {
+            stage: self._require_non_negative_state_index(
+                stage_update_counts[stage], f"stage_update_counts[{stage!r}]"
+            )
+            for stage in self.stage_names
+        }
+        diagnostic_step_index = self._require_non_negative_state_index(
+            trajectory["diagnostic_step_index"], "diagnostic_step_index"
+        )
+        int_mac_step_index = self._require_non_negative_state_index(
+            trajectory["int_mac_step_index"], "int_mac_step_index"
+        )
+
+        binary_layers = dict(self._iter_binary_modules())
+        target_second_moment = self._validate_layer_tensor_state(
+            state["target_second_moment"],
+            binary_layers,
+            label="target second moment",
+            expected_dtype=torch.float32,
+            shape_for_module=self._target_second_moment_shape,
+        )
+        accumulators = self._validate_layer_tensor_state(
+            state["accumulators"],
+            binary_layers,
+            label="accumulator",
+            expected_dtype=torch.int8,
+            shape_for_module=self._accumulator_shape,
+        )
+        layer_force_scales = self._validate_layer_summary_state(
+            state["layer_force_scales"], binary_layers, "layer_force_scales"
+        )
+        layer_effective_gammas = self._validate_layer_summary_state(
+            state["layer_effective_gammas"], binary_layers, "layer_effective_gammas"
+        )
+        solver_state = self._validate_solver_state(
+            self._require_state_mapping(state["solver"], "solver")
+        )
+
+        self.eta = eta
+        self.schedule_epoch = schedule_epoch
+        self._stage_index = stage_index
+        self.stage_update_counts = validated_stage_counts
+        self._diagnostic_step_index = diagnostic_step_index
+        self._int_mac_step_index = int_mac_step_index
+        self._target_second_moment = target_second_moment
+        self._accumulators = accumulators
+        self.layer_force_scales = layer_force_scales
+        self.layer_effective_gammas = layer_effective_gammas
+
+        self.ising_solver.num_sweeps = solver_state["num_sweeps"]
+        self.ising_solver.update_prob = solver_state["update_prob"]
+        self.ising_solver.update_mode = solver_state["update_mode"]
+        self.ising_solver.set_beta_schedule(
+            beta_init=solver_state["beta_init"],
+            beta_final=solver_state["beta_final"],
+            beta_schedule=solver_state["beta_schedule"],
+        )
 
     def _is_active_layer(self, name):
         return not self.stage_wise or self._layer_stages.get(name) == self.active_stage
