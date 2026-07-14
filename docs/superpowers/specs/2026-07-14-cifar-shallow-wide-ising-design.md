@@ -4,7 +4,7 @@
 
 Replace the CIFAR-10 BResNet20 experiment target with a shallower, wider BNN and add a hardware-compatible persistent gradient accumulator so that the primary formal objective is:
 
-1. reduce the matched Ising-minus-Classic accuracy gap from 19.13 percentage points to at most 8 percentage points; and
+1. reduce the matched Classic-minus-Ising accuracy gap from 19.13 percentage points to at most 8 percentage points; and
 2. keep 50-epoch Ising final accuracy at or above the current 62.04% result.
 
 The comparison must use the same new architecture, seeds, data path, base learning rate, and training budget for Classic and Ising. A smaller gap caused only by a worse Classic model is insufficient unless the Ising accuracy floor is also met.
@@ -174,7 +174,9 @@ Current-batch and next-batch loss diagnostics are active-stage aggregates, with 
 3. retain only the old/new binary tensors for the changed active stage;
 4. when the next normal training batch is fetched, evaluate it once with the new tensors and once with the old tensors under the same isolated evaluation procedure, restore the new tensors, and continue normal training without an extra iterator advance.
 
-The loss diagnostic is opt-in and sampled every 50 Ising steps in Phase 2/3, with interval 1 in smoke. A gate that uses next-batch loss requires at least 20 matched observations per case. Cases with fewer observations may still report accuracy but cannot pass a loss-based high-sweep advancement gate.
+The loss diagnostic is opt-in and sampled at interval 1 in smoke, every 10 eligible Ising steps in Phase 1, and every 50 eligible Ising steps in Phase 2/3. The final processed batch of every epoch is never eligible, including when `max_train_batches_per_epoch` shortens the epoch, so every delayed next-batch measurement resolves before that epoch's history and checkpoint are finalized. The delayed result belongs to the epoch in which its Ising update occurred.
+
+A gate that uses next-batch loss requires at least 20 matched observations per case. Loss-delta ranking is all-or-none across the compared candidate set: include it only if every candidate has at least 20 observations; otherwise omit that ranking dimension for every candidate. Cases with fewer observations may still report accuracy but cannot pass a loss-based high-sweep advancement gate.
 
 ## Experiment Workflow
 
@@ -237,9 +239,9 @@ All comparisons freeze the inherited A2 CIFAR-10 controls unless the case name e
 - probabilistic update mode, stage-wise scheduling, and theoretical `1/fan_in` force scaling;
 - weight decay `1e-4`, label smoothing 0, identical data augmentation, and seeds 2026–2028.
 
-Phase 1 excludes non-finite, incomplete, frozen, or provenance-invalid cases, then ranks candidates lexicographically by accuracy AUC descending, final accuracy descending, worst-tail accuracy descending, late-drop ascending, mean next-batch loss delta ascending when sufficiently sampled, Ising time ascending, update probability ascending, sweeps ascending, and mu ascending. “Two best” and “current best” always refer to this ordering.
+Define `gap_pp = mean_classic_final_accuracy - mean_ising_final_accuracy`, so a smaller non-negative value is better and a negative value means Ising is better. Phase 1 excludes non-finite, incomplete, frozen, or provenance-invalid cases, then ranks candidates lexicographically by accuracy AUC descending, final accuracy descending, worst-tail accuracy descending, late-drop ascending, mean next-batch loss delta ascending only when every candidate has at least 20 observations, Ising time ascending, update probability ascending, sweeps ascending, and mu ascending. “Two best” and “current best” always refer to this ordering.
 
-Phase 2 ranks only complete deployable low-sweep INT8 cohorts lexicographically by mean final accuracy descending, matched Ising–Classic gap ascending, mean AUC descending, mean worst-tail accuracy descending, mean late-drop ascending, mean next-batch loss delta ascending when sufficiently sampled, sweeps ascending, update probability ascending, and mu ascending. All floating ties use exact unrounded values before the final numeric tie-breaks.
+Phase 2 ranks only complete deployable low-sweep INT8 cohorts lexicographically by mean final accuracy descending, matched `gap_pp` ascending, mean AUC descending, mean worst-tail accuracy descending, mean late-drop ascending, mean next-batch loss delta ascending only when every candidate cohort has at least 20 observations per case, sweeps ascending, update probability ascending, and mu ascending. If any candidate lacks the required loss observations, omit the loss dimension for the entire ranking. All floating ties use exact unrounded values before the final numeric tie-breaks.
 
 ## Selection And Success Rules
 
