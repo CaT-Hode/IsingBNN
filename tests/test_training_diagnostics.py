@@ -1,14 +1,27 @@
 import json
 import math
 import random
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
 
+import training
 from models.bnn import BinaryLinear
-from solver.hybrid_optimizer import BinaryLayerUpdate, BinaryUpdateSnapshot
+from solver.hybrid_optimizer import (
+    BinaryLayerUpdate,
+    BinaryUpdateSnapshot,
+    DynamicTargetQUBOOptimizer,
+)
+from training import (
+    TrainConfig,
+    _effective_train_batches,
+    _iter_training_batches,
+    _loss_diagnostic_eligible,
+)
 from training_diagnostics import LossDeltaTracker, apply_snapshot, isolated_loss
 from training_state import capture_rng_state, restore_rng_state
 
@@ -286,3 +299,178 @@ def test_loss_delta_tracker_rejects_finite_overflow_without_partial_mutation(
     assert getattr(tracker, sum_name) == 1e308
     assert getattr(tracker, count_name) == 1
     json.dumps(tracker.summary(), allow_nan=False)
+
+
+class CountingBatches:
+    def __init__(self, count):
+        self.count = count
+        self.fetched = 0
+
+    def __len__(self):
+        return self.count
+
+    def __iter__(self):
+        for index in range(self.count):
+            self.fetched += 1
+            yield torch.tensor([[float(index)]]), torch.tensor([0])
+
+
+def test_shortened_epoch_does_not_fetch_or_sample_past_final_processed_batch():
+    loader = CountingBatches(3)
+
+    batches = list(_iter_training_batches(loader, max_batches=2))
+
+    assert _effective_train_batches(loader, max_batches=2) == 2
+    assert len(batches) == 2
+    assert loader.fetched == 2
+    assert _loss_diagnostic_eligible(0, 0, 2, 1) is True
+    assert _loss_diagnostic_eligible(1, 1, 2, 1) is False
+
+
+class _CountingLoader:
+    def __init__(self, loader):
+        self.loader = loader
+        self.fetched = 0
+        self.generator = loader.generator
+        self.sampler = loader.sampler
+
+    def __len__(self):
+        return len(self.loader)
+
+    def __iter__(self):
+        for batch in self.loader:
+            self.fetched += 1
+            yield batch
+
+
+class _FlipOnceSolver:
+    def __init__(self):
+        self.num_sweeps = 1
+        self.beta_init = 0.1
+        self.beta_final = 1.0
+        self.beta_schedule = "cosine"
+        self.update_prob = 1.0
+        self.update_mode = "probabilistic"
+        self.solve_count = 0
+
+    def set_beta_schedule(self, *, beta_init=None, beta_final=None, beta_schedule=None):
+        if beta_init is not None:
+            self.beta_init = beta_init
+        if beta_final is not None:
+            self.beta_final = beta_final
+        if beta_schedule is not None:
+            self.beta_schedule = beta_schedule
+
+    def solve_batch(self, _couplings, *, init_states, **_kwargs):
+        self.solve_count += 1
+        return -init_states if self.solve_count == 1 else init_states.clone()
+
+
+class _DiagnosticBNN(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layer1 = nn.Sequential(BinaryLinear(2, 2, bias=False))
+        self.fc = nn.Linear(2, 2, bias=False)
+        self.layer1[0].set_direct(True)
+        with torch.no_grad():
+            self.layer1[0].weight.copy_(
+                torch.tensor([[1.0, -1.0], [-1.0, 1.0]])
+            )
+            self.layer1[0].scale.fill_(1.0)
+            self.fc.weight.copy_(torch.eye(2))
+
+    def forward(self, data):
+        return self.fc(self.layer1(data))
+
+
+def test_run_training_records_current_and_next_loss_without_extra_fetch(
+    monkeypatch,
+    tmp_path,
+):
+    inputs = torch.tensor(
+        [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]], dtype=torch.float32
+    )
+    targets = torch.tensor([0, 1, 0])
+    generator = torch.Generator().manual_seed(2026)
+    train_loader = _CountingLoader(
+        DataLoader(
+            TensorDataset(inputs, targets),
+            batch_size=1,
+            shuffle=False,
+            generator=generator,
+        )
+    )
+    test_loader = DataLoader(TensorDataset(inputs, targets), batch_size=1)
+    model = _DiagnosticBNN()
+    initial_binary_weight = model.layer1[0].weight.detach().clone()
+    solver = _FlipOnceSolver()
+
+    monkeypatch.setattr(
+        training,
+        "build_dataloaders",
+        lambda **_kwargs: (train_loader, test_loader),
+    )
+    monkeypatch.setattr(
+        training,
+        "build_model",
+        lambda _dataset, device, **_kwargs: model.to(device),
+    )
+
+    def build_test_optimizers(*, model, lr, weight_decay, **kwargs):
+        adam = torch.optim.AdamW(model.fc.parameters(), lr=lr, weight_decay=weight_decay)
+        ising = DynamicTargetQUBOOptimizer(
+            model,
+            solver,
+            eta=kwargs["ising_eta"],
+            gamma=kwargs["ising_gamma"],
+            target_ema_decay=kwargs["ising_target_ema_decay"],
+            target_rms_floor=kwargs["ising_target_rms_floor"],
+            target_step_rms_max=kwargs["ising_target_step_rms_max"],
+            stage_wise=kwargs["ising_stage_wise"],
+            force_scale_mode=kwargs["ising_force_scale_mode"],
+            accumulator_bits=kwargs["ising_accumulator_bits"],
+            accumulator_mu=kwargs["ising_accumulator_mu"],
+            accumulator_deadzone=kwargs["ising_accumulator_deadzone"],
+        )
+        return adam, ising
+
+    monkeypatch.setattr(training, "build_optimizers", build_test_optimizers)
+    config = TrainConfig(
+        mode="ising",
+        dataset="mnist",
+        model_variant="mnist_tiny_cnn",
+        epochs=1,
+        batch_size=1,
+        lr=0.0,
+        seed=2026,
+        ising_eta_schedule="constant",
+        ising_accumulator_bits=4,
+        ising_accumulator_mu=0.5,
+        ising_accumulator_deadzone=0.25,
+        ising_loss_diagnostics=True,
+        ising_loss_diagnostics_interval=1,
+        max_train_batches_per_epoch=2,
+        max_test_batches=1,
+        history_path=str(tmp_path / "history.json"),
+        checkpoint_path=str(tmp_path / "checkpoint.pt"),
+        status_path=str(tmp_path / "status.json"),
+    )
+
+    result = training.run_training(config)
+
+    assert train_loader.fetched == 2
+    assert solver.solve_count == 2
+    assert torch.equal(
+        model.layer1[0].weight,
+        -initial_binary_weight.to(model.layer1[0].weight.device),
+    )
+    loss_summary = result["history"][0]["ising_update_loss"]
+    assert loss_summary["current_batch_count"] == 1
+    assert loss_summary["next_batch_count"] == 1
+    assert loss_summary["current_batch_loss_delta"] > 0.0
+    assert loss_summary["next_batch_loss_delta"] > 0.0
+    json.dumps(result["history"], allow_nan=False)
+    checkpoint = torch.load(
+        Path(config.checkpoint_path), map_location="cpu", weights_only=True
+    )
+    assert checkpoint["loss_diagnostic_step_index"] == 2

@@ -518,6 +518,8 @@ def test_interrupted_and_uninterrupted_ising_training_resume_exactly(monkeypatch
         ising_accumulator_bits=4,
         ising_accumulator_mu=0.25,
         ising_accumulator_deadzone=0.25,
+        ising_loss_diagnostics=True,
+        ising_loss_diagnostics_interval=1,
         ema_decay=0.9,
         compile_model=False,
     )
@@ -578,7 +580,11 @@ def test_interrupted_and_uninterrupted_ising_training_resume_exactly(monkeypatch
     assert_nested_equal(resumed_checkpoint["rng_state"], full_checkpoint["rng_state"])
     assert_nested_equal(resumed_checkpoint["dataloader_state"], full_checkpoint["dataloader_state"])
     assert resumed_checkpoint["next_epoch"] == full_checkpoint["next_epoch"] == 2
-    assert resumed_checkpoint["loss_diagnostic_step_index"] == 0
+    assert (
+        resumed_checkpoint["loss_diagnostic_step_index"]
+        == full_checkpoint["loss_diagnostic_step_index"]
+        == 4
+    )
 
 
 def test_resume_rejects_invalid_schema_fingerprint_and_missing_state(monkeypatch, tmp_path):

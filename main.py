@@ -317,6 +317,11 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
         help="Whole-J_aug quantization method used by the Ising solver.",
     )
     parser.add_argument("--ising_coupling_quant_bits", type=int, default=argparse.SUPPRESS, choices=[4, 6, 8], help="Whole-J_aug quantization bit width.")
+    parser.add_argument("--ising_accumulator_bits", type=int, default=argparse.SUPPRESS, choices=[0, 4], help="Signed residual-vote accumulator bit width. Use 0 to disable or 4 to enable.")
+    parser.add_argument("--ising_accumulator_mu", type=float, default=argparse.SUPPRESS, help="Accumulator field strength multiplier.")
+    parser.add_argument("--ising_accumulator_deadzone", type=float, default=argparse.SUPPRESS, help="Residual deadzone as a fraction of per-output residual RMS.")
+    parser.add_argument("--ising_loss_diagnostics", action="store_true", default=argparse.SUPPRESS, help="Sample isolated current- and next-batch loss deltas for Ising updates.")
+    parser.add_argument("--ising_loss_diagnostics_interval", type=int, default=argparse.SUPPRESS, help="Sample Ising update loss every N actual Ising optimizer steps.")
     parser.add_argument("--compute_profile", action="store_true", default=argparse.SUPPRESS, help="Record compute/timing proxy metrics in history.")
     parser.add_argument("--compute_profile_interval", type=int, default=argparse.SUPPRESS, help="Record compute profile every N batches.")
     parser.add_argument("--compute_profile_scale_mode", type=str, default=argparse.SUPPRESS, choices=["actual", "frozen_scale_control"], help="Keep current Ising scale-gradient semantics or run frozen-scale compute control.")

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import math
 import random
 import sys
@@ -17,6 +18,7 @@ from tqdm import tqdm
 from data_pipeline import build_dataloaders, build_test_loader
 from main import build_criterion, build_model, build_optimizers, learning_rate_details, resolve_model_variant
 from models.bnn import BinaryConv2d, BinaryLinear, configure_binary_layers_for_ising
+from training_diagnostics import LossDeltaTracker, apply_snapshot, isolated_loss
 from training_state import (
     atomic_torch_save,
     atomic_write_json,
@@ -395,11 +397,16 @@ def _memory_stats(device: torch.device) -> dict:
         return {
             "peak_memory_allocated_mb": 0.0,
             "peak_memory_reserved_mb": 0.0,
+            "device_total_memory_mb": 0.0,
         }
     mb = 1024 ** 2
     return {
         "peak_memory_allocated_mb": round(torch.cuda.max_memory_allocated(device) / mb, 2),
         "peak_memory_reserved_mb": round(torch.cuda.max_memory_reserved(device) / mb, 2),
+        "device_total_memory_mb": round(
+            torch.cuda.get_device_properties(device).total_memory / mb,
+            2,
+        ),
     }
 
 
@@ -605,6 +612,7 @@ def _epoch_history(
     current_ising_int_mac_diagnostics: dict | None,
     current_ising_quantization_stats: dict | None,
     current_ising_compute_stats: dict | None,
+    current_ising_update_loss: dict | None,
     compute_profile_summary: dict | None,
     config: TrainConfig,
     compile_active: bool,
@@ -654,6 +662,12 @@ def _epoch_history(
         "ising_force_scale_mode": config.ising_force_scale_mode if config.mode == "ising" else None,
         "ising_coupling_quant_method": config.ising_coupling_quant_method if config.mode == "ising" else None,
         "ising_coupling_quant_bits": config.ising_coupling_quant_bits if config.mode == "ising" else None,
+        "ising_accumulator_bits": config.ising_accumulator_bits if config.mode == "ising" else None,
+        "ising_accumulator_mu": config.ising_accumulator_mu if config.mode == "ising" else None,
+        "ising_accumulator_deadzone": config.ising_accumulator_deadzone if config.mode == "ising" else None,
+        "ising_loss_diagnostics": config.ising_loss_diagnostics if config.mode == "ising" else None,
+        "ising_loss_diagnostics_interval": config.ising_loss_diagnostics_interval if config.mode == "ising" else None,
+        "ising_update_loss": current_ising_update_loss,
         "ising_layer_force_scales": current_ising_layer_force_scales,
         "ising_optimizer_state": current_ising_state,
         "ising_diagnostics_enabled": config.ising_diagnostics if config.mode == "ising" else None,
@@ -762,6 +776,26 @@ def _validate_nonempty_training_trajectory(config: TrainConfig, train_loader) ->
     max_batches = config.max_train_batches_per_epoch
     if max_batches is not None and (type(max_batches) is not int or max_batches <= 0):
         raise ValueError("Training configuration would process zero training batches per epoch")
+
+
+def _effective_train_batches(loader, max_batches) -> int:
+    available_batches = len(loader)
+    if max_batches is None:
+        return available_batches
+    return min(available_batches, max_batches)
+
+
+def _iter_training_batches(loader, max_batches):
+    return itertools.islice(loader, _effective_train_batches(loader, max_batches))
+
+
+def _loss_diagnostic_eligible(
+    step_index: int,
+    batch_index: int,
+    effective_batches: int,
+    interval: int,
+) -> bool:
+    return step_index % interval == 0 and batch_index < effective_batches - 1
 
 
 def _validate_model_state(model, state, *, name: str) -> None:
@@ -1163,6 +1197,12 @@ def run_training(
             f"int_mac_beta_multiplier={config.ising_int_mac_beta_multiplier} "
             f"coupling_quant={config.ising_coupling_quant_method}/"
             f"{config.ising_coupling_quant_bits}bit "
+            f"accumulator_bits={config.ising_accumulator_bits} "
+            f"accumulator_mu={config.ising_accumulator_mu} "
+            f"accumulator_deadzone={config.ising_accumulator_deadzone} "
+            "accumulator_formula=H_total-H=-gamma*residual_rms*W_old-mu*residual_rms*A/7 "
+            f"loss_diagnostics={config.ising_loss_diagnostics} "
+            f"loss_diagnostics_interval={config.ising_loss_diagnostics_interval} "
             f"compute_profile={config.compute_profile} "
             f"compute_profile_scale_mode={config.compute_profile_scale_mode}"
         )
@@ -1215,22 +1255,36 @@ def run_training(
         total = 0
         processed_batches = 0
         ising_step_count = 0
+        loss_delta_tracker = LossDeltaTracker()
+        pending_loss_snapshot = None
         phase_timer = _PhaseTimer(device)
         if compute_profiler is not None:
             compute_profiler.begin_epoch()
         current_lr = adam_optimizer.param_groups[0]["lr"]
         current_ising_eta = ising_optimizer.eta if ising_optimizer is not None else None
-        progress = tqdm(
+        effective_train_batches = _effective_train_batches(
             train_loader,
+            config.max_train_batches_per_epoch,
+        )
+        progress = tqdm(
+            _iter_training_batches(train_loader, config.max_train_batches_per_epoch),
+            total=effective_train_batches,
             desc=f"Epoch {epoch + 1}/{config.epochs} [Train]",
             **_progress_kwargs(leave=False),
         )
 
         for batch_index, (data, target) in enumerate(progress):
-            if config.max_train_batches_per_epoch is not None and batch_index >= config.max_train_batches_per_epoch:
-                break
             data = data.to(device)
             target = target.to(device)
+            if pending_loss_snapshot is not None:
+                new_loss = isolated_loss(model, criterion, data, target)
+                apply_snapshot(model, pending_loss_snapshot, use_old=True)
+                try:
+                    old_loss = isolated_loss(model, criterion, data, target)
+                finally:
+                    apply_snapshot(model, pending_loss_snapshot, use_old=False)
+                loss_delta_tracker.add_next(new_loss - old_loss)
+                pending_loss_snapshot = None
             adam_optimizer.zero_grad()
 
             if compute_profiler is not None:
@@ -1271,10 +1325,32 @@ def run_training(
                 )
             )
             if should_step_ising:
+                loss_diagnostic_eligible = (
+                    config.ising_loss_diagnostics
+                    and _loss_diagnostic_eligible(
+                        loss_diagnostic_step_index,
+                        batch_index,
+                        effective_train_batches,
+                        config.ising_loss_diagnostics_interval,
+                    )
+                )
+                pre_ising_loss = (
+                    isolated_loss(model, criterion, data, target)
+                    if loss_diagnostic_eligible
+                    else None
+                )
                 ising_token = phase_timer.start("ising")
-                ising_optimizer.step()
+                changed_snapshot = ising_optimizer.step(
+                    capture_weights=loss_diagnostic_eligible
+                )
                 phase_timer.stop(ising_token)
                 ising_step_count += 1
+                loss_diagnostic_step_index += 1
+                if loss_diagnostic_eligible:
+                    post_ising_loss = isolated_loss(model, criterion, data, target)
+                    loss_delta_tracker.add_current(post_ising_loss - pre_ising_loss)
+                    if changed_snapshot is not None:
+                        pending_loss_snapshot = changed_snapshot
             ema_update_step += 1
             _update_ema_model(ema_model, model, _compute_ema_decay(config.ema_decay, ema_update_step))
 
@@ -1286,6 +1362,7 @@ def run_training(
                 Acc=f"{100.0 * correct / total:.2f}%",
             )
 
+        assert pending_loss_snapshot is None
         scheduler.step()
         _update_ising_eta(
             ising_optimizer,
@@ -1355,6 +1432,9 @@ def run_training(
             current_ising_int_mac_diagnostics=current_ising_int_mac_diagnostics,
             current_ising_quantization_stats=current_ising_quantization_stats,
             current_ising_compute_stats=current_ising_compute_stats,
+            current_ising_update_loss=(
+                loss_delta_tracker.summary() if config.mode == "ising" else None
+            ),
             compute_profile_summary=compute_profile_summary,
             config=config,
             compile_active=compile_active,

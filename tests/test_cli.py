@@ -155,6 +155,93 @@ def test_cli_parses_a2_scale_controls():
     assert config.ising_target_step_rms_max == pytest.approx(0.15)
 
 
+def test_cli_parses_accumulator_and_loss_diagnostic_controls():
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "train",
+            "--mode",
+            "ising",
+            "--dataset",
+            "cifar10",
+            "--model_variant",
+            "cifar_shallow_wide",
+            "--ising_accumulator_bits",
+            "4",
+            "--ising_accumulator_mu",
+            "0.5",
+            "--ising_accumulator_deadzone",
+            "0.25",
+            "--ising_loss_diagnostics",
+            "--ising_loss_diagnostics_interval",
+            "10",
+        ]
+    )
+    config = _train_config_from_namespace(args)
+
+    assert config.ising_accumulator_bits == 4
+    assert config.ising_accumulator_mu == pytest.approx(0.5)
+    assert config.ising_accumulator_deadzone == pytest.approx(0.25)
+    assert config.ising_loss_diagnostics is True
+    assert config.ising_loss_diagnostics_interval == 10
+
+
+def test_accumulator_and_loss_diagnostic_controls_are_recorded_in_history():
+    config = TrainConfig(
+        mode="ising",
+        ising_accumulator_bits=4,
+        ising_accumulator_mu=0.5,
+        ising_accumulator_deadzone=0.25,
+        ising_loss_diagnostics=True,
+        ising_loss_diagnostics_interval=10,
+    )
+    loss_summary = {
+        "current_batch_loss_delta": -0.125,
+        "current_batch_count": 2,
+        "next_batch_loss_delta": -0.25,
+        "next_batch_count": 1,
+    }
+
+    history = _epoch_history(
+        epoch=1,
+        avg_loss=0.5,
+        raw_test_acc=90.0,
+        ema_test_acc=None,
+        best_test_acc=90.0,
+        current_lr=1e-3,
+        current_ising_eta=0.2,
+        current_ising_beta_init=0.1,
+        current_ising_layer_force_scales=None,
+        current_ising_state=None,
+        current_ising_diagnostics=None,
+        current_ising_int_mac_diagnostics=None,
+        current_ising_quantization_stats=None,
+        current_ising_compute_stats=None,
+        current_ising_update_loss=loss_summary,
+        compute_profile_summary=None,
+        config=config,
+        compile_active=False,
+        train_batches_per_epoch=2,
+        measured_train_batches=2,
+        epoch_duration_sec=1.0,
+        forward_total_sec=0.1,
+        backward_total_sec=0.2,
+        adam_step_total_sec=0.1,
+        ising_step_count=2,
+        ising_step_total_sec=0.5,
+        device=torch.device("cpu"),
+    )
+
+    assert history["ising_accumulator_bits"] == 4
+    assert history["ising_accumulator_mu"] == pytest.approx(0.5)
+    assert history["ising_accumulator_deadzone"] == pytest.approx(0.25)
+    assert history["ising_loss_diagnostics"] is True
+    assert history["ising_loss_diagnostics_interval"] == 10
+    assert history["ising_update_loss"] == loss_summary
+    assert history["device_total_memory_mb"] == 0.0
+    json.dumps(history, allow_nan=False)
+
+
 def test_a2_scale_controls_and_gamma_scale_mode_are_recorded_in_history():
     config = TrainConfig(
         mode="ising",
@@ -177,6 +264,7 @@ def test_a2_scale_controls_and_gamma_scale_mode_are_recorded_in_history():
         current_ising_int_mac_diagnostics=None,
         current_ising_quantization_stats=None,
         current_ising_compute_stats=None,
+        current_ising_update_loss=None,
         compute_profile_summary=None,
         config=config,
         compile_active=False,
