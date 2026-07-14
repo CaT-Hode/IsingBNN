@@ -321,7 +321,7 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ising_accumulator_mu", type=float, default=argparse.SUPPRESS, help="Accumulator field strength multiplier.")
     parser.add_argument("--ising_accumulator_deadzone", type=float, default=argparse.SUPPRESS, help="Residual deadzone as a fraction of per-output residual RMS.")
     parser.add_argument("--ising_loss_diagnostics", action="store_true", default=argparse.SUPPRESS, help="Sample isolated current- and next-batch loss deltas for Ising updates.")
-    parser.add_argument("--ising_loss_diagnostics_interval", type=int, default=argparse.SUPPRESS, help="Sample Ising update loss every N actual Ising optimizer steps.")
+    parser.add_argument("--ising_loss_diagnostics_interval", type=_positive_int, default=argparse.SUPPRESS, help="Sample Ising update loss every N actual Ising optimizer steps.")
     parser.add_argument("--compute_profile", action="store_true", default=argparse.SUPPRESS, help="Record compute/timing proxy metrics in history.")
     parser.add_argument("--compute_profile_interval", type=int, default=argparse.SUPPRESS, help="Record compute profile every N batches.")
     parser.add_argument("--compute_profile_scale_mode", type=str, default=argparse.SUPPRESS, choices=["actual", "frozen_scale_control"], help="Keep current Ising scale-gradient semantics or run frozen-scale compute control.")
@@ -366,6 +366,20 @@ def _optional_float(value: str) -> float | None:
     if value.lower() in {"none", "null", "off"}:
         return None
     return float(value)
+
+
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "ising_loss_diagnostics_interval must be a positive integer"
+        ) from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(
+            "ising_loss_diagnostics_interval must be a positive integer"
+        )
+    return parsed
 
 
 def _optional_string(value: str) -> str | None:

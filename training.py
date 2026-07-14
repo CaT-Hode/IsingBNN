@@ -778,6 +778,14 @@ def _validate_nonempty_training_trajectory(config: TrainConfig, train_loader) ->
         raise ValueError("Training configuration would process zero training batches per epoch")
 
 
+def _validate_loss_diagnostic_interval(config: TrainConfig) -> None:
+    interval = config.ising_loss_diagnostics_interval
+    if type(interval) is not int or interval <= 0:
+        raise ValueError(
+            "ising_loss_diagnostics_interval must be a positive integer"
+        )
+
+
 def _effective_train_batches(loader, max_batches) -> int:
     available_batches = len(loader)
     if max_batches is None:
@@ -1024,6 +1032,7 @@ def run_training(
     *,
     epoch_checkpoint_callback: Callable[[int, Path], None] | None = None,
 ) -> dict:
+    _validate_loss_diagnostic_interval(config)
     config.dataset = config.dataset.lower()
     config.model_variant = resolve_model_variant(config.dataset, config.model_variant)
     fingerprint = trajectory_fingerprint(config)

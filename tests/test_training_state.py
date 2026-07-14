@@ -959,6 +959,48 @@ def test_zero_max_train_batches_is_rejected_before_outputs_mutate(monkeypatch, t
     assert json.loads(status_path.read_text(encoding="utf-8")) == sentinel
 
 
+@pytest.mark.parametrize("interval", [True, 0, -1, 1.5, "2"])
+def test_invalid_loss_diagnostic_interval_is_rejected_before_outputs_mutate(
+    monkeypatch,
+    tmp_path,
+    interval,
+):
+    monkeypatch.setattr(
+        training,
+        "build_dataloaders",
+        lambda **_kwargs: pytest.fail("invalid interval reached data setup"),
+    )
+    monkeypatch.setattr(
+        training,
+        "build_model",
+        lambda *_args, **_kwargs: pytest.fail("invalid interval reached model setup"),
+    )
+    status_path = tmp_path / "invalid_interval_status.json"
+    sentinel = {"sentinel": "invalid-loss-interval"}
+    atomic_write_json(status_path, sentinel)
+    config = TrainConfig(
+        mode="ising",
+        dataset="mnist",
+        model_variant="mnist_tiny_cnn",
+        epochs=1,
+        ising_loss_diagnostics=True,
+        ising_loss_diagnostics_interval=interval,
+        checkpoint_path=str(tmp_path / "invalid_interval.pt"),
+        history_path=str(tmp_path / "invalid_interval_history.json"),
+        status_path=str(status_path),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="ising_loss_diagnostics_interval must be a positive integer",
+    ):
+        training.run_training(config)
+
+    assert not Path(config.checkpoint_path).exists()
+    assert not Path(config.history_path).exists()
+    assert json.loads(status_path.read_text(encoding="utf-8")) == sentinel
+
+
 def test_zero_length_drop_last_loader_is_rejected_before_outputs_mutate(monkeypatch, tmp_path):
     inputs = torch.tensor([[1.0, 0.0]])
     targets = torch.tensor([0])

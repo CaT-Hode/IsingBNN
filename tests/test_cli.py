@@ -186,6 +186,53 @@ def test_cli_parses_accumulator_and_loss_diagnostic_controls():
     assert config.ising_loss_diagnostics_interval == 10
 
 
+@pytest.mark.parametrize("interval", ["0", "-1"])
+def test_cli_rejects_non_positive_loss_diagnostic_interval(interval, capsys):
+    parser = build_parser()
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["train", "--ising_loss_diagnostics_interval", interval]
+        )
+
+    assert (
+        "ising_loss_diagnostics_interval must be a positive integer"
+        in capsys.readouterr().err
+    )
+
+
+def test_toml_loss_diagnostic_interval_is_validated_before_training_setup(
+    monkeypatch,
+    tmp_path,
+):
+    config_path = tmp_path / "invalid_loss_interval.toml"
+    config_path.write_text(
+        textwrap.dedent(
+            """
+            [training]
+            mode = "ising"
+            dataset = "mnist"
+            ising_loss_diagnostics = true
+            ising_loss_diagnostics_interval = 0
+            """
+        ).strip(),
+        encoding="utf-8",
+    )
+    args = build_parser().parse_args(["train", "--config", str(config_path)])
+    config = _train_config_from_namespace(args)
+    monkeypatch.setattr(
+        training,
+        "build_dataloaders",
+        lambda **_kwargs: pytest.fail("invalid TOML reached training setup"),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="ising_loss_diagnostics_interval must be a positive integer",
+    ):
+        training.run_training(config)
+
+
 def test_accumulator_and_loss_diagnostic_controls_are_recorded_in_history():
     config = TrainConfig(
         mode="ising",
