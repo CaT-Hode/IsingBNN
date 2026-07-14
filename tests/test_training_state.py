@@ -14,6 +14,7 @@ import data_pipeline
 import training
 from models.bnn import BinaryConv2d, BinaryLinear
 from solver.hybrid_optimizer import DynamicTargetQUBOOptimizer
+from training import TestConfig as EvaluationConfig
 from training import TrainConfig
 from training_state import (
     atomic_torch_save,
@@ -774,6 +775,8 @@ def test_relocated_resume_materializes_best_alias_when_no_new_best(monkeypatch, 
     current = torch.load(result["checkpoint_path"], map_location="cpu", weights_only=True)
     best = torch.load(result["best_checkpoint_path"], map_location="cpu", weights_only=True)
     assert current["next_epoch"] == 2
+    assert best["artifact_type"] == "evaluation_only"
+    assert best["schema_version"] == 1
     assert_nested_equal(best["model_state_dict"], current["best_model_state_dict"])
     assert len(json.loads(Path(result["history_path"]).read_text(encoding="utf-8"))) == 2
     status = json.loads(Path(relocated.status_path).read_text(encoding="utf-8"))
@@ -815,5 +818,176 @@ def test_already_complete_relocated_resume_materializes_every_output(monkeypatch
     latest = torch.load(result["latest_checkpoint_path"], map_location="cpu", weights_only=True)
     best = torch.load(result["best_checkpoint_path"], map_location="cpu", weights_only=True)
     assert current["next_epoch"] == latest["next_epoch"] == 1
+    assert best["artifact_type"] == "evaluation_only"
+    assert best["schema_version"] == 1
     assert_nested_equal(best["model_state_dict"], current["best_model_state_dict"])
     assert json.loads(Path(relocated.status_path).read_text(encoding="utf-8"))["stage"] == "completed"
+
+
+def test_best_alias_is_evaluation_only_and_current_latest_remain_coherent(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        training,
+        "build_model",
+        lambda _dataset, device, **_kwargs: TinyResumeBNN().to(device),
+    )
+    monkeypatch.setattr(training, "build_dataloaders", tiny_loaders)
+    monkeypatch.setattr(
+        training,
+        "build_test_loader",
+        lambda **kwargs: tiny_loaders(
+            batch_size=kwargs["batch_size"],
+            seed=2026,
+        )[1],
+    )
+    config = TrainConfig(
+        mode="classic",
+        dataset="mnist",
+        model_variant="mnist_tiny_cnn",
+        epochs=1,
+        batch_size=2,
+        seed=2026,
+        checkpoint_path=str(tmp_path / "coherent.pt"),
+        history_path=str(tmp_path / "coherent_history.json"),
+        status_path=str(tmp_path / "coherent_status.json"),
+    )
+    result = training.run_training(config)
+    current = torch.load(result["checkpoint_path"], map_location="cpu", weights_only=True)
+    latest = torch.load(result["latest_checkpoint_path"], map_location="cpu", weights_only=True)
+    best = torch.load(result["best_checkpoint_path"], map_location="cpu", weights_only=True)
+
+    assert_nested_equal(latest, current)
+    assert current["schema_version"] == 2
+    assert "artifact_type" not in current
+    assert set(best) == {
+        "artifact_type",
+        "schema_version",
+        "model_state_dict",
+        "dataset",
+        "mode",
+        "config",
+        "best_test_acc",
+    }
+    assert best["artifact_type"] == "evaluation_only"
+    assert best["schema_version"] == 1
+    assert_nested_equal(best["model_state_dict"], current["best_model_state_dict"])
+    evaluation = training.run_evaluation(
+        EvaluationConfig(
+            checkpoint_path=result["best_checkpoint_path"],
+            batch_size=2,
+            num_workers=0,
+        )
+    )
+    assert evaluation["accuracy"] == pytest.approx(current["best_test_acc"])
+
+
+def test_best_evaluation_artifact_is_rejected_for_resume_before_outputs_mutate(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        training,
+        "build_model",
+        lambda _dataset, device, **_kwargs: TinyResumeBNN().to(device),
+    )
+    monkeypatch.setattr(training, "build_dataloaders", tiny_loaders)
+    source = TrainConfig(
+        mode="classic",
+        dataset="mnist",
+        model_variant="mnist_tiny_cnn",
+        epochs=1,
+        batch_size=2,
+        seed=2026,
+        checkpoint_path=str(tmp_path / "source.pt"),
+        history_path=str(tmp_path / "source_history.json"),
+    )
+    result = training.run_training(source)
+    status_path = tmp_path / "resume_status.json"
+    sentinel = {"sentinel": "evaluation-only"}
+    atomic_write_json(status_path, sentinel)
+    resume = replace(
+        source,
+        checkpoint_path=str(tmp_path / "resume.pt"),
+        history_path=str(tmp_path / "resume_history.json"),
+        status_path=str(status_path),
+        resume_from=result["best_checkpoint_path"],
+    )
+
+    def fail_if_model_is_built(*_args, **_kwargs):
+        raise AssertionError("evaluation-only resume should be rejected before model construction")
+
+    monkeypatch.setattr(training, "build_model", fail_if_model_is_built)
+
+    with pytest.raises(ValueError, match="evaluation-only.*not resumable"):
+        training.run_training(resume)
+
+    assert not Path(resume.checkpoint_path).exists()
+    assert not Path(resume.history_path).exists()
+    assert json.loads(status_path.read_text(encoding="utf-8")) == sentinel
+
+
+def test_zero_max_train_batches_is_rejected_before_outputs_mutate(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        training,
+        "build_model",
+        lambda _dataset, device, **_kwargs: TinyResumeBNN().to(device),
+    )
+    monkeypatch.setattr(training, "build_dataloaders", tiny_loaders)
+    status_path = tmp_path / "zero_max_status.json"
+    sentinel = {"sentinel": "zero-max"}
+    atomic_write_json(status_path, sentinel)
+    config = TrainConfig(
+        mode="classic",
+        dataset="mnist",
+        model_variant="mnist_tiny_cnn",
+        epochs=1,
+        batch_size=2,
+        seed=2026,
+        max_train_batches_per_epoch=0,
+        checkpoint_path=str(tmp_path / "zero_max.pt"),
+        history_path=str(tmp_path / "zero_max_history.json"),
+        status_path=str(status_path),
+    )
+
+    with pytest.raises(ValueError, match="zero training batches"):
+        training.run_training(config)
+
+    assert not Path(config.checkpoint_path).exists()
+    assert not Path(config.history_path).exists()
+    assert json.loads(status_path.read_text(encoding="utf-8")) == sentinel
+
+
+def test_zero_length_drop_last_loader_is_rejected_before_outputs_mutate(monkeypatch, tmp_path):
+    inputs = torch.tensor([[1.0, 0.0]])
+    targets = torch.tensor([0])
+    dataset = TensorDataset(inputs, targets)
+
+    def zero_length_loaders(*, batch_size, **_kwargs):
+        train = DataLoader(dataset, batch_size=batch_size, shuffle=False, drop_last=True)
+        test = DataLoader(dataset, batch_size=batch_size, shuffle=False)
+        assert len(train) == 0
+        return train, test
+
+    monkeypatch.setattr(
+        training,
+        "build_model",
+        lambda _dataset, device, **_kwargs: TinyResumeBNN().to(device),
+    )
+    monkeypatch.setattr(training, "build_dataloaders", zero_length_loaders)
+    status_path = tmp_path / "zero_loader_status.json"
+    sentinel = {"sentinel": "zero-loader"}
+    atomic_write_json(status_path, sentinel)
+    config = TrainConfig(
+        mode="classic",
+        dataset="mnist",
+        model_variant="mnist_tiny_cnn",
+        epochs=1,
+        batch_size=2,
+        seed=2026,
+        checkpoint_path=str(tmp_path / "zero_loader.pt"),
+        history_path=str(tmp_path / "zero_loader_history.json"),
+        status_path=str(status_path),
+    )
+
+    with pytest.raises(ValueError, match="zero training batches"):
+        training.run_training(config)
+
+    assert not Path(config.checkpoint_path).exists()
+    assert not Path(config.history_path).exists()
+    assert json.loads(status_path.read_text(encoding="utf-8")) == sentinel

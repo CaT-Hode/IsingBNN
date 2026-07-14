@@ -87,6 +87,17 @@ def test_train_and_test_smoke(tmp_path):
     )
     assert "Accuracy:" in test_result.stdout
 
+    best_result = _run(
+        "test",
+        "--checkpoint_path",
+        str(checkpoint_path.with_name("smoke_model_best.pt")),
+        "--batch_size",
+        "512",
+        "--num_workers",
+        "0",
+    )
+    assert "Accuracy:" in best_result.stdout
+
 
 def test_default_output_conventions():
     config = TrainConfig(mode="ising", dataset="mnist")

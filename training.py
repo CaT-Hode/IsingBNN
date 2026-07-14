@@ -726,6 +726,9 @@ _REQUIRED_CHECKPOINT_KEYS = {
     "config",
 }
 
+_EVALUATION_ARTIFACT_TYPE = "evaluation_only"
+_EVALUATION_ARTIFACT_SCHEMA_VERSION = 1
+
 
 def _validate_checkpoint_header(checkpoint, fingerprint: dict, target_epochs: int) -> int:
     if not isinstance(checkpoint, Mapping):
@@ -748,6 +751,17 @@ def _validate_checkpoint_header(checkpoint, fingerprint: dict, target_epochs: in
         if type(value) is not int or value < 0:
             raise ValueError(f"Resume checkpoint {key} must be a non-negative integer")
     return next_epoch
+
+
+def _validate_nonempty_training_trajectory(config: TrainConfig, train_loader) -> None:
+    if type(config.epochs) is not int or config.epochs <= 0:
+        raise ValueError("Training configuration would process zero training batches")
+    available_batches = len(train_loader)
+    if type(available_batches) is not int or available_batches <= 0:
+        raise ValueError("Training loader would process zero training batches per epoch")
+    max_batches = config.max_train_batches_per_epoch
+    if max_batches is not None and (type(max_batches) is not int or max_batches <= 0):
+        raise ValueError("Training configuration would process zero training batches per epoch")
 
 
 def _validate_model_state(model, state, *, name: str) -> None:
@@ -954,6 +968,23 @@ def _checkpoint_payload(
     }
 
 
+def _best_evaluation_artifact(
+    *,
+    config: TrainConfig,
+    best_model_state_dict,
+    best_test_acc: float,
+) -> dict:
+    return {
+        "artifact_type": _EVALUATION_ARTIFACT_TYPE,
+        "schema_version": _EVALUATION_ARTIFACT_SCHEMA_VERSION,
+        "model_state_dict": best_model_state_dict,
+        "dataset": config.dataset,
+        "mode": config.mode,
+        "config": asdict(config),
+        "best_test_acc": best_test_acc,
+    }
+
+
 def run_training(
     config: TrainConfig,
     *,
@@ -962,6 +993,14 @@ def run_training(
     config.dataset = config.dataset.lower()
     config.model_variant = resolve_model_variant(config.dataset, config.model_variant)
     fingerprint = trajectory_fingerprint(config)
+    resume_checkpoint = None
+    if config.resume_from:
+        resume_checkpoint = torch.load(config.resume_from, map_location="cpu", weights_only=True)
+        if (
+            isinstance(resume_checkpoint, Mapping)
+            and resume_checkpoint.get("artifact_type") == _EVALUATION_ARTIFACT_TYPE
+        ):
+            raise ValueError("evaluation-only checkpoint artifact is not resumable")
     _set_random_seed(config.seed)
     device = get_device()
     lr_info = learning_rate_details(config.dataset, config.mode, config.lr, batch_size=config.batch_size)
@@ -977,6 +1016,7 @@ def run_training(
         drop_last_train=config.drop_last_train,
         seed=config.seed,
     )
+    _validate_nonempty_training_trajectory(config, train_loader)
     model = build_model(
         config.dataset,
         device,
@@ -1035,8 +1075,7 @@ def run_training(
     best_model_state_dict = deepcopy(model.state_dict())
     start_epoch = 0
 
-    if config.resume_from:
-        resume_checkpoint = torch.load(config.resume_from, map_location="cpu", weights_only=True)
+    if resume_checkpoint is not None:
         start_epoch = _validate_checkpoint_components(
             resume_checkpoint,
             fingerprint=fingerprint,
@@ -1380,7 +1419,14 @@ def run_training(
         _save_checkpoint(checkpoint_payload, checkpoint_path)
         _save_checkpoint(checkpoint_payload, latest_checkpoint_path)
         if is_new_best:
-            _save_checkpoint(checkpoint_payload, best_checkpoint_path)
+            _save_checkpoint(
+                _best_evaluation_artifact(
+                    config=config,
+                    best_model_state_dict=best_model_state_dict,
+                    best_test_acc=best_test_acc,
+                ),
+                best_checkpoint_path,
+            )
         _log(f"Checkpoint saved to {checkpoint_path}")
         if epoch_checkpoint_callback is not None:
             epoch_checkpoint_callback(epoch + 1, Path(checkpoint_path))
@@ -1426,8 +1472,11 @@ def run_training(
         train_loader=train_loader,
         history=history,
     )
-    best_checkpoint = dict(completed_checkpoint)
-    best_checkpoint["model_state_dict"] = best_model_state_dict
+    best_checkpoint = _best_evaluation_artifact(
+        config=config,
+        best_model_state_dict=best_model_state_dict,
+        best_test_acc=best_test_acc,
+    )
     _save_checkpoint(completed_checkpoint, checkpoint_path)
     _save_checkpoint(completed_checkpoint, latest_checkpoint_path)
     _save_checkpoint(best_checkpoint, best_checkpoint_path)
