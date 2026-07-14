@@ -12,7 +12,10 @@ from models.bnn import (
     iter_binary_weight_parameters,
 )
 from solver import quantization
-from solver.hybrid_optimizer import DynamicTargetQUBOOptimizer
+from solver.hybrid_optimizer import (
+    BinaryUpdateSnapshot,
+    DynamicTargetQUBOOptimizer,
+)
 
 
 def _build_optimizers(model, mode="ising"):
@@ -333,8 +336,87 @@ def test_direct_binary_ising_step_writes_pure_spins():
         }
     }
 
-    optimizer.step()
+    result = optimizer.step()
 
+    assert result is None
+    assert torch.all(layer.weight == -1.0)
+
+
+def test_step_snapshot_contains_only_changed_layers_from_active_stage():
+    class SnapshotModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer1 = torch.nn.Sequential(
+                BinaryLinear(2, 2, bias=False),
+                BinaryLinear(2, 2, bias=False),
+            )
+            self.layer2 = torch.nn.Sequential(BinaryLinear(2, 2, bias=False))
+            for module in self.modules():
+                if isinstance(module, BinaryLinear):
+                    module.set_direct(True)
+            with torch.no_grad():
+                self.layer1[0].weight.fill_(1.0)
+                self.layer1[1].weight.fill_(-1.0)
+                self.layer2[0].weight.fill_(1.0)
+
+        def forward(self, x):
+            return self.layer2(self.layer1(x))
+
+    model = SnapshotModel()
+    optimizer = DynamicTargetQUBOOptimizer(
+        model=model,
+        ising_solver=_AllNegativeSolver(),
+        eta=0.1,
+        gamma=0.0,
+        stage_wise=True,
+    )
+    record = {
+        "X": torch.eye(2),
+        "dZ": torch.ones(2, 2),
+    }
+    optimizer.record = {
+        "layer1.0": dict(record),
+        "layer1.1": dict(record),
+        "layer2.0": dict(record),
+    }
+
+    snapshot = optimizer.step(capture_weights=True)
+
+    assert isinstance(snapshot, BinaryUpdateSnapshot)
+    assert snapshot.stage == "layer1"
+    assert [layer.name for layer in snapshot.layers] == ["layer1.0"]
+    update = snapshot.layers[0]
+    assert torch.all(update.old_weight == 1.0)
+    assert torch.all(update.new_weight == -1.0)
+    assert update.old_weight.data_ptr() != model.layer1[0].weight.data_ptr()
+    assert update.new_weight.data_ptr() != model.layer1[0].weight.data_ptr()
+    assert torch.all(model.layer1[0].weight == -1.0)
+    assert torch.all(model.layer1[1].weight == -1.0)
+    assert torch.all(model.layer2[0].weight == 1.0)
+    assert optimizer.active_stage == "layer2"
+
+
+def test_zero_change_step_returns_no_delayed_snapshot():
+    layer = BinaryLinear(2, 2, bias=False)
+    layer.set_direct(True)
+    with torch.no_grad():
+        layer.weight.fill_(-1.0)
+    optimizer = DynamicTargetQUBOOptimizer(
+        model=torch.nn.Sequential(layer),
+        ising_solver=_AllNegativeSolver(),
+        eta=0.1,
+        gamma=0.0,
+    )
+    optimizer.record = {
+        "0": {
+            "X": torch.eye(2),
+            "dZ": torch.ones(2, 2),
+        }
+    }
+
+    snapshot = optimizer.step(capture_weights=True)
+
+    assert snapshot is None
     assert torch.all(layer.weight == -1.0)
 
 

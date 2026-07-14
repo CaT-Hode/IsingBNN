@@ -32,7 +32,7 @@ dev = [
 testpaths = ["tests"]
 
 [tool.setuptools]
-py-modules = ["main", "training", "training_state", "data_pipeline"]
+py-modules = ["main", "training", "training_state", "training_diagnostics", "data_pipeline"]
 
 [tool.setuptools.packages.find]
 include = ["models*", "solver*", "tools*"]

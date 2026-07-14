@@ -1,12 +1,26 @@
 import copy
 import math
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
 
 from models.bnn import BinaryConv2d, BinaryLinear
 from solver.quantization import augment_couplings, quantize_augmented_couplings
+
+
+@dataclass(frozen=True, slots=True)
+class BinaryLayerUpdate:
+    name: str
+    old_weight: torch.Tensor
+    new_weight: torch.Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class BinaryUpdateSnapshot:
+    stage: str
+    layers: tuple[BinaryLayerUpdate, ...]
 
 
 def _dynamo_disable(function):
@@ -893,13 +907,15 @@ class DynamicTargetQUBOOptimizer:
             accumulator[key] = accumulator.get(key, 0.0) + float(value)
             accumulator[f"{key}_per_batch"] = accumulator.get(f"{key}_per_batch", 0.0) + float(value)
 
-    def step(self):
+    def step(self, *, capture_weights: bool = False) -> BinaryUpdateSnapshot | None:
         """
         Perform one block-coordinate update using the batched Ising Solver.
         Features adaptive gradient normalization for Z_tilde objective target generation.
         """
         collect_diagnostics = self._should_collect_diagnostics()
         collect_int_mac_diagnostics = self._should_collect_int_mac_diagnostics()
+        updated_stage = self.active_stage
+        changed_layers = []
         updated = False
         for name, module in self._iter_binary_modules():
             if not self._is_active_layer(name):
@@ -922,6 +938,15 @@ class DynamicTargetQUBOOptimizer:
                 collect_int_mac_diagnostics,
             )
 
+            if capture_weights and torch.any(W_old != new_W).item():
+                changed_layers.append(
+                    BinaryLayerUpdate(
+                        name=name,
+                        old_weight=W_old.clone(),
+                        new_weight=new_W.detach().clone(),
+                    )
+                )
+
             with torch.no_grad():
                 module.weight.data.copy_(new_W)
             updated = True
@@ -932,6 +957,9 @@ class DynamicTargetQUBOOptimizer:
             self._stage_index = (self._stage_index + 1) % len(self.stage_names)
         self._diagnostic_step_index += 1
         self._int_mac_step_index += 1
+        if not changed_layers:
+            return None
+        return BinaryUpdateSnapshot(stage=updated_stage, layers=tuple(changed_layers))
 
     def _layer_record(self, layer_name):
         rec = self.record.get(layer_name, None)
