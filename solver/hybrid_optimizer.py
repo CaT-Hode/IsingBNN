@@ -312,7 +312,7 @@ class DynamicTargetQUBOOptimizer:
             )
         return dict(solver_state)
 
-    def load_state_dict(self, state) -> None:
+    def _validated_state_dict(self, state):
         state = self._require_state_mapping(state, "optimizer state")
         self._require_state_keys(
             state,
@@ -422,17 +422,37 @@ class DynamicTargetQUBOOptimizer:
             self._require_state_mapping(state["solver"], "solver")
         )
 
-        self.eta = eta
-        self.schedule_epoch = schedule_epoch
-        self._stage_index = stage_index
-        self.stage_update_counts = validated_stage_counts
-        self._diagnostic_step_index = diagnostic_step_index
-        self._int_mac_step_index = int_mac_step_index
-        self._target_second_moment = target_second_moment
-        self._accumulators = accumulators
-        self.layer_force_scales = layer_force_scales
-        self.layer_effective_gammas = layer_effective_gammas
+        return {
+            "eta": eta,
+            "schedule_epoch": schedule_epoch,
+            "stage_index": stage_index,
+            "stage_update_counts": validated_stage_counts,
+            "diagnostic_step_index": diagnostic_step_index,
+            "int_mac_step_index": int_mac_step_index,
+            "target_second_moment": target_second_moment,
+            "accumulators": accumulators,
+            "layer_force_scales": layer_force_scales,
+            "layer_effective_gammas": layer_effective_gammas,
+            "solver": solver_state,
+        }
 
+    def validate_state_dict(self, state) -> None:
+        self._validated_state_dict(state)
+
+    def load_state_dict(self, state) -> None:
+        validated = self._validated_state_dict(state)
+        self.eta = validated["eta"]
+        self.schedule_epoch = validated["schedule_epoch"]
+        self._stage_index = validated["stage_index"]
+        self.stage_update_counts = validated["stage_update_counts"]
+        self._diagnostic_step_index = validated["diagnostic_step_index"]
+        self._int_mac_step_index = validated["int_mac_step_index"]
+        self._target_second_moment = validated["target_second_moment"]
+        self._accumulators = validated["accumulators"]
+        self.layer_force_scales = validated["layer_force_scales"]
+        self.layer_effective_gammas = validated["layer_effective_gammas"]
+
+        solver_state = validated["solver"]
         self.ising_solver.num_sweeps = solver_state["num_sweeps"]
         self.ising_solver.update_prob = solver_state["update_prob"]
         self.ising_solver.update_mode = solver_state["update_mode"]

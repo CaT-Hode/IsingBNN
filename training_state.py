@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import random
 import tempfile
@@ -42,11 +43,24 @@ def capture_rng_state() -> dict[str, object]:
     }
 
 
-def restore_rng_state(state: Mapping[str, object]) -> None:
+def _validate_torch_rng_tensor(value, expected, *, label: str) -> None:
+    if not isinstance(value, torch.Tensor):
+        raise ValueError(f"{label} must be a tensor")
+    if value.device.type != "cpu" or value.dtype != torch.uint8 or value.shape != expected.shape:
+        raise ValueError(
+            f"{label} must be a CPU uint8 tensor with shape {tuple(expected.shape)}"
+        )
+
+
+def validate_rng_state(state: Mapping[str, object]) -> None:
     required = {"python", "numpy", "torch_cpu", "torch_cuda"}
-    if set(state) != required:
+    if not isinstance(state, Mapping) or set(state) != required:
         raise ValueError(f"RNG state keys must be exactly {sorted(required)}")
-    random.setstate(state["python"])
+    try:
+        random.Random().setstate(state["python"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid Python RNG state") from exc
+
     numpy_state = state["numpy"]
     if not isinstance(numpy_state, Mapping) or set(numpy_state) != {
         "bit_generator",
@@ -56,6 +70,69 @@ def restore_rng_state(state: Mapping[str, object]) -> None:
         "cached_gaussian",
     }:
         raise ValueError("Unsupported or incomplete NumPy RNG state")
+    raw_numpy_values = numpy_state["state"]
+    if (
+        numpy_state["bit_generator"] != "MT19937"
+        or not isinstance(raw_numpy_values, (list, tuple))
+        or len(raw_numpy_values) != 624
+        or any(
+            type(value) is not int or not 0 <= value <= np.iinfo(np.uint32).max
+            for value in raw_numpy_values
+        )
+        or type(numpy_state["position"]) is not int
+        or not 0 <= numpy_state["position"] <= 624
+        or type(numpy_state["has_gaussian"]) is not int
+        or numpy_state["has_gaussian"] not in {0, 1}
+        or isinstance(numpy_state["cached_gaussian"], bool)
+        or not isinstance(numpy_state["cached_gaussian"], (int, float))
+        or not math.isfinite(numpy_state["cached_gaussian"])
+    ):
+        raise ValueError("Invalid NumPy RNG state")
+    validated_numpy_state = (
+        numpy_state["bit_generator"],
+        np.asarray(raw_numpy_values, dtype=np.uint32),
+        numpy_state["position"],
+        numpy_state["has_gaussian"],
+        numpy_state["cached_gaussian"],
+    )
+    try:
+        np.random.RandomState().set_state(validated_numpy_state)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid NumPy RNG state") from exc
+
+    cpu_generator = torch.Generator(device="cpu")
+    _validate_torch_rng_tensor(
+        state["torch_cpu"],
+        cpu_generator.get_state(),
+        label="Torch CPU RNG state",
+    )
+    try:
+        cpu_generator.set_state(state["torch_cpu"])
+    except RuntimeError as exc:
+        raise ValueError("Invalid Torch CPU RNG state") from exc
+
+    cuda_states = state["torch_cuda"]
+    if not isinstance(cuda_states, (list, tuple)):
+        raise ValueError("Torch CUDA RNG state must be a list")
+    expected_cuda_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    if len(cuda_states) != expected_cuda_count:
+        raise ValueError(
+            f"Torch CUDA RNG state count must be {expected_cuda_count}, got {len(cuda_states)}"
+        )
+    for device_index, cuda_state in enumerate(cuda_states):
+        generator = torch.Generator(device=f"cuda:{device_index}")
+        label = f"Torch CUDA RNG state[{device_index}]"
+        _validate_torch_rng_tensor(cuda_state, generator.get_state(), label=label)
+        try:
+            generator.set_state(cuda_state)
+        except RuntimeError as exc:
+            raise ValueError(f"Invalid {label}") from exc
+
+
+def restore_rng_state(state: Mapping[str, object]) -> None:
+    validate_rng_state(state)
+    numpy_state = state["numpy"]
+    random.setstate(state["python"])
     np.random.set_state(
         (
             numpy_state["bit_generator"],
@@ -66,11 +143,8 @@ def restore_rng_state(state: Mapping[str, object]) -> None:
         )
     )
     torch.set_rng_state(state["torch_cpu"])
-    cuda_states = state["torch_cuda"]
-    if cuda_states:
-        if not torch.cuda.is_available():
-            raise RuntimeError("Checkpoint contains CUDA RNG state but CUDA is unavailable")
-        torch.cuda.set_rng_state_all(cuda_states)
+    if state["torch_cuda"]:
+        torch.cuda.set_rng_state_all(state["torch_cuda"])
 
 
 def _generator_state(generator) -> torch.Tensor | None:
@@ -98,19 +172,38 @@ def capture_dataloader_state(loader) -> dict[str, object]:
     }
 
 
-def _restore_generator_state(generator, saved_state, *, owner: str) -> None:
+def _validate_generator_state(generator, saved_state, *, owner: str) -> None:
     if saved_state is None:
         if generator is not None:
             raise ValueError(f"{owner} generator presence does not match checkpoint")
         return
     if not isinstance(generator, torch.Generator):
         raise ValueError(f"{owner} is missing the checkpointed torch.Generator")
-    generator.set_state(saved_state)
+    expected = generator.get_state()
+    if (
+        not isinstance(saved_state, torch.Tensor)
+        or saved_state.device.type != "cpu"
+        or saved_state.dtype != torch.uint8
+        or saved_state.shape != expected.shape
+    ):
+        raise ValueError(
+            f"{owner} generator state must be a CPU uint8 tensor with shape {tuple(expected.shape)}"
+        )
+    temporary = torch.Generator(device=generator.device)
+    try:
+        temporary.set_state(saved_state)
+    except RuntimeError as exc:
+        raise ValueError(f"Invalid {owner} generator state") from exc
 
 
-def restore_dataloader_state(loader, state: Mapping[str, object]) -> None:
+def validate_dataloader_state(loader, state: Mapping[str, object]) -> None:
     required = {"schema_version", "loader_generator_state", "sampler"}
-    if set(state) != required or type(state["schema_version"]) is not int or state["schema_version"] != 1:
+    if (
+        not isinstance(state, Mapping)
+        or set(state) != required
+        or type(state["schema_version"]) is not int
+        or state["schema_version"] != 1
+    ):
         raise ValueError("Unsupported or incomplete DataLoader state")
     sampler_state = state["sampler"]
     if not isinstance(sampler_state, Mapping) or set(sampler_state) != {"type", "generator_state"}:
@@ -121,16 +214,37 @@ def restore_dataloader_state(loader, state: Mapping[str, object]) -> None:
         raise ValueError(
             f"Sampler type mismatch: checkpoint={sampler_state['type']!r}, current={current_sampler_type!r}"
         )
-    _restore_generator_state(
-        getattr(loader, "generator", None),
+    loader_generator = getattr(loader, "generator", None)
+    sampler_generator = getattr(sampler, "generator", None)
+    _validate_generator_state(
+        loader_generator,
         state["loader_generator_state"],
         owner="DataLoader",
     )
-    _restore_generator_state(
-        getattr(sampler, "generator", None),
+    _validate_generator_state(
+        sampler_generator,
         sampler_state["generator_state"],
         owner="Sampler",
     )
+    if (
+        loader_generator is not None
+        and loader_generator is sampler_generator
+        and not torch.equal(
+            state["loader_generator_state"],
+            sampler_state["generator_state"],
+        )
+    ):
+        raise ValueError("Shared DataLoader and sampler generator states must match")
+
+
+def restore_dataloader_state(loader, state: Mapping[str, object]) -> None:
+    validate_dataloader_state(loader, state)
+    loader_generator = getattr(loader, "generator", None)
+    sampler_generator = getattr(loader.sampler, "generator", None)
+    if loader_generator is not None:
+        loader_generator.set_state(state["loader_generator_state"])
+    if sampler_generator is not None and sampler_generator is not loader_generator:
+        sampler_generator.set_state(state["sampler"]["generator_state"])
 
 
 def trajectory_fingerprint(config) -> dict[str, object]:

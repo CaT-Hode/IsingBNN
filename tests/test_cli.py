@@ -372,5 +372,5 @@ def test_resume_training_uses_total_target_epochs(tmp_path):
 
     history = json.loads(history_path.read_text(encoding="utf-8"))
     assert len(history) == 2
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     assert checkpoint["next_epoch"] == 2

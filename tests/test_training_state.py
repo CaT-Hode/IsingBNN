@@ -301,6 +301,23 @@ def test_rng_state_round_trip_covers_python_numpy_torch_and_cuda():
         assert torch.equal(actual_cuda, expected_cuda)
 
 
+def test_rng_restore_validates_every_component_before_mutating_live_rng():
+    target = capture_rng_state()
+    random.random()
+    np.random.random()
+    torch.rand(3)
+    if torch.cuda.is_available():
+        torch.rand(3, device="cuda")
+    before = capture_rng_state()
+    malformed = deepcopy(target)
+    malformed["numpy"]["state"] = ["not-an-integer"]
+
+    with pytest.raises(ValueError, match="NumPy RNG state"):
+        restore_rng_state(malformed)
+
+    assert_nested_equal(capture_rng_state(), before)
+
+
 def test_trajectory_fingerprint_changes_for_trajectory_controls():
     base = TrainConfig(
         dataset="cifar10",
@@ -333,7 +350,7 @@ def test_atomic_torch_save_replaces_sibling_file(tmp_path):
 
     atomic_torch_save(path, {"value": torch.tensor([3])})
 
-    assert torch.load(path, weights_only=False)["value"].item() == 3
+    assert torch.load(path, weights_only=True)["value"].item() == 3
     assert list(tmp_path.glob(".checkpoint.pt.*.tmp")) == []
 
 
@@ -357,6 +374,22 @@ def test_dataloader_state_round_trip_restores_owned_generator_and_sampler_type()
 
     assert actual == expected
     assert state["sampler"]["type"].endswith("RandomSampler")
+
+
+def test_dataloader_restore_validates_all_generators_before_mutating_shared_generator():
+    dataset = TensorDataset(torch.arange(8))
+    generator = torch.Generator().manual_seed(2026)
+    loader = DataLoader(dataset, batch_size=2, shuffle=True, generator=generator)
+    target = capture_dataloader_state(loader)
+    list(iter(loader.sampler))
+    before = capture_dataloader_state(loader)
+    malformed = deepcopy(target)
+    malformed["sampler"]["generator_state"] = torch.zeros(1, dtype=torch.uint8)
+
+    with pytest.raises(ValueError, match="Sampler generator state"):
+        restore_dataloader_state(loader, malformed)
+
+    assert_nested_equal(capture_dataloader_state(loader), before)
 
 
 def test_training_dataloader_owns_a_seeded_generator(monkeypatch):
@@ -421,6 +454,49 @@ def assert_nested_equal(actual, expected):
         assert actual == expected
 
 
+def _replace_first_floating_tensor(state, replacement):
+    key = next(key for key, value in state.items() if value.is_floating_point())
+    state[key] = replacement(state[key])
+
+
+def _corrupt_model_dtype(checkpoint):
+    _replace_first_floating_tensor(checkpoint["model_state_dict"], lambda value: value.double())
+
+
+def _corrupt_best_model_dtype(checkpoint):
+    _replace_first_floating_tensor(checkpoint["best_model_state_dict"], lambda value: value.double())
+
+
+def _corrupt_ema_dtype(checkpoint):
+    _replace_first_floating_tensor(checkpoint["ema_state_dict"], lambda value: value.double())
+
+
+def _corrupt_adam_moment_shape(checkpoint):
+    parameter_state = next(iter(checkpoint["adam_state_dict"]["state"].values()))
+    value = parameter_state["exp_avg"]
+    parameter_state["exp_avg"] = torch.zeros(value.numel() + 1, dtype=value.dtype)
+
+
+def _corrupt_scheduler_state(checkpoint):
+    checkpoint["scheduler_state_dict"] = {}
+
+
+def _corrupt_ising_accumulator(checkpoint):
+    checkpoint["ising_state_dict"]["accumulators"]["layer1.0"] = torch.zeros(
+        2, 3, dtype=torch.int8
+    )
+
+
+def _corrupt_loader_generator(checkpoint):
+    checkpoint["dataloader_state"]["sampler"]["generator_state"] = torch.zeros(
+        1, dtype=torch.uint8
+    )
+
+
+def _corrupt_numpy_rng(checkpoint):
+    checkpoint["rng_state"]["numpy"]["state"] = ["not-an-integer"]
+
+
 def test_interrupted_and_uninterrupted_ising_training_resume_exactly(monkeypatch, tmp_path):
     monkeypatch.setattr(
         training,
@@ -441,6 +517,7 @@ def test_interrupted_and_uninterrupted_ising_training_resume_exactly(monkeypatch
         ising_accumulator_bits=4,
         ising_accumulator_mu=0.25,
         ising_accumulator_deadzone=0.25,
+        ema_decay=0.9,
         compile_model=False,
     )
     full_config = TrainConfig(
@@ -460,7 +537,7 @@ def test_interrupted_and_uninterrupted_ising_training_resume_exactly(monkeypatch
 
     def interrupt_after_first_epoch(completed_epoch, checkpoint_path):
         assert completed_epoch == 1
-        durable_checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        durable_checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
         assert durable_checkpoint["next_epoch"] == 1
         assert len(json.loads(Path(interrupted_config.history_path).read_text(encoding="utf-8"))) == 1
         status = json.loads(Path(interrupted_config.status_path).read_text(encoding="utf-8"))
@@ -477,15 +554,28 @@ def test_interrupted_and_uninterrupted_ising_training_resume_exactly(monkeypatch
         interrupted_config,
         resume_from=interrupted_config.checkpoint_path,
     )
+    real_torch_load = torch.load
+
+    def require_safe_load(*args, **kwargs):
+        assert kwargs.get("weights_only") is True
+        return real_torch_load(*args, **kwargs)
+
+    monkeypatch.setattr(training.torch, "load", require_safe_load)
     resumed = training.run_training(resume_config)
-    full_checkpoint = torch.load(full_config.checkpoint_path, map_location="cpu", weights_only=False)
-    resumed_checkpoint = torch.load(resume_config.checkpoint_path, map_location="cpu", weights_only=False)
+    full_checkpoint = torch.load(full_config.checkpoint_path, map_location="cpu", weights_only=True)
+    resumed_checkpoint = torch.load(resume_config.checkpoint_path, map_location="cpu", weights_only=True)
 
     assert mathematical_history(resumed["history"]) == mathematical_history(uninterrupted["history"])
     assert_nested_equal(resumed_checkpoint["model_state_dict"], full_checkpoint["model_state_dict"])
+    assert_nested_equal(resumed_checkpoint["best_model_state_dict"], full_checkpoint["best_model_state_dict"])
+    assert resumed_checkpoint["best_test_acc"] == full_checkpoint["best_test_acc"]
     assert_nested_equal(resumed_checkpoint["adam_state_dict"], full_checkpoint["adam_state_dict"])
     assert_nested_equal(resumed_checkpoint["ising_state_dict"], full_checkpoint["ising_state_dict"])
-    assert resumed_checkpoint["scheduler_state_dict"] == full_checkpoint["scheduler_state_dict"]
+    assert_nested_equal(resumed_checkpoint["scheduler_state_dict"], full_checkpoint["scheduler_state_dict"])
+    assert_nested_equal(resumed_checkpoint["ema_state_dict"], full_checkpoint["ema_state_dict"])
+    assert resumed_checkpoint["ema_update_step"] == full_checkpoint["ema_update_step"]
+    assert_nested_equal(resumed_checkpoint["rng_state"], full_checkpoint["rng_state"])
+    assert_nested_equal(resumed_checkpoint["dataloader_state"], full_checkpoint["dataloader_state"])
     assert resumed_checkpoint["next_epoch"] == full_checkpoint["next_epoch"] == 2
     assert resumed_checkpoint["loss_diagnostic_step_index"] == 0
 
@@ -511,7 +601,7 @@ def test_resume_rejects_invalid_schema_fingerprint_and_missing_state(monkeypatch
         history_path=str(tmp_path / "history.json"),
     )
     training.run_training(config)
-    checkpoint = torch.load(config.checkpoint_path, map_location="cpu", weights_only=False)
+    checkpoint = torch.load(config.checkpoint_path, map_location="cpu", weights_only=True)
 
     invalid_schema = deepcopy(checkpoint)
     invalid_schema["schema_version"] = 1
@@ -546,6 +636,74 @@ def test_resume_rejects_invalid_schema_fingerprint_and_missing_state(monkeypatch
         training.run_training(replace(config, resume_from=str(invalid_accumulator_path)))
 
 
+@pytest.mark.parametrize(
+    ("case_name", "corrupt", "message"),
+    [
+        ("model_dtype", _corrupt_model_dtype, "model state_dict dtype"),
+        ("best_model_dtype", _corrupt_best_model_dtype, "best model state_dict dtype"),
+        ("ema_dtype", _corrupt_ema_dtype, "EMA state_dict dtype"),
+        ("adam_shape", _corrupt_adam_moment_shape, "AdamW.*exp_avg shape"),
+        ("empty_scheduler", _corrupt_scheduler_state, "scheduler state"),
+        ("ising_shape", _corrupt_ising_accumulator, "accumulator shape"),
+        ("loader_generator", _corrupt_loader_generator, "Sampler generator state"),
+        ("numpy_rng", _corrupt_numpy_rng, "NumPy RNG state"),
+    ],
+)
+def test_resume_validates_every_component_before_model_or_status_mutation(
+    monkeypatch,
+    tmp_path,
+    case_name,
+    corrupt,
+    message,
+):
+    monkeypatch.setattr(
+        training,
+        "build_model",
+        lambda _dataset, device, **_kwargs: TinyResumeBNN().to(device),
+    )
+    monkeypatch.setattr(training, "build_dataloaders", tiny_loaders)
+    config = TrainConfig(
+        mode="ising",
+        dataset="mnist",
+        model_variant="mnist_tiny_cnn",
+        epochs=1,
+        batch_size=2,
+        seed=2026,
+        ising_sweeps=2,
+        ising_update_prob=0.5,
+        ising_accumulator_bits=4,
+        ema_decay=0.9,
+        checkpoint_path=str(tmp_path / f"{case_name}.pt"),
+        history_path=str(tmp_path / f"{case_name}_history.json"),
+        status_path=str(tmp_path / f"{case_name}_status.json"),
+    )
+    training.run_training(config)
+    checkpoint = torch.load(config.checkpoint_path, map_location="cpu", weights_only=True)
+    corrupt(checkpoint)
+    atomic_torch_save(config.checkpoint_path, checkpoint)
+    sentinel_status = {"sentinel": case_name}
+    atomic_write_json(config.status_path, sentinel_status)
+    built_models = []
+    initial_states = []
+
+    def capture_build(_dataset, device, **_kwargs):
+        model = TinyResumeBNN().to(device)
+        built_models.append(model)
+        initial_states.append(deepcopy(model.state_dict()))
+        return model
+
+    monkeypatch.setattr(training, "build_model", capture_build)
+
+    with pytest.raises(ValueError, match=message):
+        training.run_training(replace(config, resume_from=config.checkpoint_path))
+
+    assert torch.equal(
+        built_models[-1].state_dict()["fc.weight"],
+        initial_states[-1]["fc.weight"],
+    )
+    assert json.loads(Path(config.status_path).read_text(encoding="utf-8")) == sentinel_status
+
+
 def test_resume_rejects_model_architecture_mismatch(monkeypatch, tmp_path):
     monkeypatch.setattr(
         training,
@@ -572,3 +730,90 @@ def test_resume_rejects_model_architecture_mismatch(monkeypatch, tmp_path):
 
     with pytest.raises(RuntimeError, match="state_dict"):
         training.run_training(replace(config, resume_from=config.checkpoint_path))
+
+
+def test_relocated_resume_materializes_best_alias_when_no_new_best(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        training,
+        "build_model",
+        lambda _dataset, device, **_kwargs: TinyResumeBNN().to(device),
+    )
+    monkeypatch.setattr(training, "build_dataloaders", tiny_loaders)
+    monkeypatch.setattr(training, "evaluate_model", lambda *_args, **_kwargs: 50.0)
+    source = TrainConfig(
+        mode="classic",
+        dataset="mnist",
+        model_variant="mnist_tiny_cnn",
+        epochs=2,
+        batch_size=2,
+        seed=2026,
+        checkpoint_path=str(tmp_path / "source.pt"),
+        history_path=str(tmp_path / "source_history.json"),
+        status_path=str(tmp_path / "source_status.json"),
+    )
+
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        training.run_training(
+            source,
+            epoch_checkpoint_callback=lambda *_args: (_ for _ in ()).throw(
+                RuntimeError("simulated interruption")
+            ),
+        )
+
+    relocated = replace(
+        source,
+        checkpoint_path=str(tmp_path / "relocated.pt"),
+        history_path=str(tmp_path / "relocated_history.json"),
+        status_path=str(tmp_path / "relocated_status.json"),
+        resume_from=source.checkpoint_path,
+    )
+    result = training.run_training(relocated)
+
+    for key in ("checkpoint_path", "latest_checkpoint_path", "best_checkpoint_path", "history_path"):
+        assert Path(result[key]).exists(), key
+    current = torch.load(result["checkpoint_path"], map_location="cpu", weights_only=True)
+    best = torch.load(result["best_checkpoint_path"], map_location="cpu", weights_only=True)
+    assert current["next_epoch"] == 2
+    assert_nested_equal(best["model_state_dict"], current["best_model_state_dict"])
+    assert len(json.loads(Path(result["history_path"]).read_text(encoding="utf-8"))) == 2
+    status = json.loads(Path(relocated.status_path).read_text(encoding="utf-8"))
+    assert status["stage"] == "completed"
+
+
+def test_already_complete_relocated_resume_materializes_every_output(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        training,
+        "build_model",
+        lambda _dataset, device, **_kwargs: TinyResumeBNN().to(device),
+    )
+    monkeypatch.setattr(training, "build_dataloaders", tiny_loaders)
+    source = TrainConfig(
+        mode="classic",
+        dataset="mnist",
+        model_variant="mnist_tiny_cnn",
+        epochs=1,
+        batch_size=2,
+        seed=2026,
+        checkpoint_path=str(tmp_path / "complete_source.pt"),
+        history_path=str(tmp_path / "complete_source_history.json"),
+        status_path=str(tmp_path / "complete_source_status.json"),
+    )
+    training.run_training(source)
+    relocated = replace(
+        source,
+        checkpoint_path=str(tmp_path / "complete_relocated.pt"),
+        history_path=str(tmp_path / "complete_relocated_history.json"),
+        status_path=str(tmp_path / "complete_relocated_status.json"),
+        resume_from=source.checkpoint_path,
+    )
+
+    result = training.run_training(relocated)
+
+    for key in ("checkpoint_path", "latest_checkpoint_path", "best_checkpoint_path", "history_path"):
+        assert Path(result[key]).exists(), key
+    current = torch.load(result["checkpoint_path"], map_location="cpu", weights_only=True)
+    latest = torch.load(result["latest_checkpoint_path"], map_location="cpu", weights_only=True)
+    best = torch.load(result["best_checkpoint_path"], map_location="cpu", weights_only=True)
+    assert current["next_epoch"] == latest["next_epoch"] == 1
+    assert_nested_equal(best["model_state_dict"], current["best_model_state_dict"])
+    assert json.loads(Path(relocated.status_path).read_text(encoding="utf-8"))["stage"] == "completed"

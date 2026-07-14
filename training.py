@@ -25,6 +25,8 @@ from training_state import (
     restore_dataloader_state,
     restore_rng_state,
     trajectory_fingerprint,
+    validate_dataloader_state,
+    validate_rng_state,
 )
 
 
@@ -748,17 +750,169 @@ def _validate_checkpoint_header(checkpoint, fingerprint: dict, target_epochs: in
     return next_epoch
 
 
-def _validate_model_state_shapes(model, state, *, name: str) -> None:
+def _validate_model_state(model, state, *, name: str) -> None:
     expected = model.state_dict()
     if not isinstance(state, Mapping) or set(state) != set(expected):
         raise RuntimeError(f"{name} state_dict keys do not match the requested model architecture")
-    mismatched = [
-        key
-        for key, expected_tensor in expected.items()
-        if not isinstance(state[key], torch.Tensor) or state[key].shape != expected_tensor.shape
-    ]
-    if mismatched:
-        raise RuntimeError(f"{name} state_dict tensor shapes do not match: {mismatched}")
+    for key, expected_tensor in expected.items():
+        value = state[key]
+        if not isinstance(value, torch.Tensor) or value.shape != expected_tensor.shape:
+            raise RuntimeError(
+                f"{name} state_dict tensor shape for {key!r} must be "
+                f"{tuple(expected_tensor.shape)}"
+            )
+        if value.dtype != expected_tensor.dtype:
+            raise ValueError(
+                f"{name} state_dict dtype for {key!r} must be "
+                f"{expected_tensor.dtype}, got {value.dtype}"
+            )
+
+
+def _validate_adam_state(adam_optimizer, state, *, next_epoch: int) -> None:
+    if not isinstance(state, Mapping) or set(state) != {"state", "param_groups"}:
+        raise ValueError("AdamW state must contain exact state and param_groups sections")
+    saved_groups = state["param_groups"]
+    saved_parameter_states = state["state"]
+    current_state = adam_optimizer.state_dict()
+    current_groups = current_state["param_groups"]
+    live_groups = adam_optimizer.param_groups
+    if not isinstance(saved_groups, list) or len(saved_groups) != len(current_groups):
+        raise ValueError("AdamW param_groups do not match the receiving optimizer")
+    if not isinstance(saved_parameter_states, Mapping):
+        raise ValueError("AdamW parameter state must be a mapping")
+
+    parameter_by_saved_id = {}
+    for group_index, (saved_group, current_group, live_group) in enumerate(
+        zip(saved_groups, current_groups, live_groups, strict=True)
+    ):
+        if not isinstance(saved_group, Mapping) or set(saved_group) != set(current_group):
+            raise ValueError(f"AdamW param_groups[{group_index}] keys do not match")
+        saved_ids = saved_group["params"]
+        live_parameters = live_group["params"]
+        if (
+            not isinstance(saved_ids, list)
+            or len(saved_ids) != len(live_parameters)
+            or any(type(identifier) is not int for identifier in saved_ids)
+        ):
+            raise ValueError(f"AdamW param_groups[{group_index}] parameter layout does not match")
+        for key, current_value in current_group.items():
+            if key in {"params", "lr"}:
+                continue
+            if type(saved_group[key]) is not type(current_value) or saved_group[key] != current_value:
+                raise ValueError(f"AdamW param_groups[{group_index}][{key!r}] does not match")
+        learning_rate = saved_group["lr"]
+        if isinstance(learning_rate, bool) or not isinstance(learning_rate, (int, float)) or not math.isfinite(learning_rate):
+            raise ValueError(f"AdamW param_groups[{group_index}] lr must be finite")
+        for saved_id, parameter in zip(saved_ids, live_parameters, strict=True):
+            if saved_id in parameter_by_saved_id:
+                raise ValueError(f"AdamW duplicate parameter id {saved_id}")
+            parameter_by_saved_id[saved_id] = parameter
+
+    saved_state_ids = set(saved_parameter_states)
+    if any(type(identifier) is not int for identifier in saved_state_ids):
+        raise ValueError("AdamW parameter state ids must be integers")
+    if not saved_state_ids <= set(parameter_by_saved_id):
+        raise ValueError("AdamW parameter state contains unknown parameter ids")
+    if next_epoch > 0 and saved_state_ids != set(parameter_by_saved_id):
+        raise ValueError("AdamW parameter state must cover every receiving parameter")
+    for parameter_id, parameter_state in saved_parameter_states.items():
+        parameter = parameter_by_saved_id[parameter_id]
+        group = next(
+            group for group in saved_groups if parameter_id in group["params"]
+        )
+        expected_keys = {"step", "exp_avg", "exp_avg_sq"}
+        if group["amsgrad"]:
+            expected_keys.add("max_exp_avg_sq")
+        if not isinstance(parameter_state, Mapping) or set(parameter_state) != expected_keys:
+            raise ValueError(f"AdamW state[{parameter_id}] keys must be {sorted(expected_keys)}")
+        step = parameter_state["step"]
+        if (
+            not isinstance(step, torch.Tensor)
+            or step.numel() != 1
+            or not step.is_floating_point()
+            or not torch.isfinite(step).all().item()
+            or step.item() < 0
+        ):
+            raise ValueError(f"AdamW state[{parameter_id}] step must be a finite scalar tensor")
+        for moment_name in expected_keys - {"step"}:
+            moment = parameter_state[moment_name]
+            if not isinstance(moment, torch.Tensor) or moment.shape != parameter.shape:
+                actual_shape = None if not isinstance(moment, torch.Tensor) else tuple(moment.shape)
+                raise ValueError(
+                    f"AdamW state[{parameter_id}] {moment_name} shape must be "
+                    f"{tuple(parameter.shape)}, got {actual_shape}"
+                )
+            if moment.dtype != parameter.dtype:
+                raise ValueError(
+                    f"AdamW state[{parameter_id}] {moment_name} dtype must be "
+                    f"{parameter.dtype}, got {moment.dtype}"
+                )
+
+
+def _validate_scheduler_state(scheduler, state, *, next_epoch: int, adam_state) -> None:
+    expected = scheduler.state_dict()
+    if not isinstance(state, Mapping) or set(state) != set(expected):
+        raise ValueError("scheduler state keys do not match CosineAnnealingLR")
+    for key in ("T_max", "eta_min", "base_lrs", "verbose"):
+        if type(state[key]) is not type(expected[key]) or state[key] != expected[key]:
+            raise ValueError(f"scheduler state {key!r} does not match the configured scheduler")
+    if type(state["last_epoch"]) is not int or state["last_epoch"] != next_epoch:
+        raise ValueError("scheduler state last_epoch must equal next_epoch")
+    if type(state["_step_count"]) is not int or state["_step_count"] != next_epoch + 1:
+        raise ValueError("scheduler state _step_count must equal next_epoch + 1")
+    if type(state["_get_lr_called_within_step"]) is not bool:
+        raise ValueError("scheduler state _get_lr_called_within_step must be boolean")
+    last_lrs = state["_last_lr"]
+    if (
+        not isinstance(last_lrs, list)
+        or len(last_lrs) != len(adam_state["param_groups"])
+        or any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in last_lrs)
+    ):
+        raise ValueError("scheduler state _last_lr must contain one finite value per param group")
+    for group_index, (last_lr, group) in enumerate(
+        zip(last_lrs, adam_state["param_groups"], strict=True)
+    ):
+        if group["lr"] != last_lr:
+            raise ValueError(
+                f"scheduler state _last_lr[{group_index}] must match AdamW param-group lr"
+            )
+
+
+def _validate_checkpoint_components(
+    checkpoint,
+    *,
+    fingerprint,
+    config,
+    model,
+    adam_optimizer,
+    scheduler,
+    ising_optimizer,
+    ema_model,
+    train_loader,
+) -> int:
+    next_epoch = _validate_checkpoint_header(checkpoint, fingerprint, config.epochs)
+    _validate_model_state(model, checkpoint["model_state_dict"], name="model")
+    _validate_model_state(model, checkpoint["best_model_state_dict"], name="best model")
+    _validate_adam_state(adam_optimizer, checkpoint["adam_state_dict"], next_epoch=next_epoch)
+    _validate_scheduler_state(
+        scheduler,
+        checkpoint["scheduler_state_dict"],
+        next_epoch=next_epoch,
+        adam_state=checkpoint["adam_state_dict"],
+    )
+    saved_ising_state = checkpoint["ising_state_dict"]
+    if (ising_optimizer is None) != (saved_ising_state is None):
+        raise ValueError("Resume checkpoint Ising optimizer presence does not match mode")
+    if ising_optimizer is not None:
+        ising_optimizer.validate_state_dict(saved_ising_state)
+    saved_ema_state = checkpoint["ema_state_dict"]
+    if (ema_model is None) != (saved_ema_state is None):
+        raise ValueError("Resume checkpoint EMA presence does not match configuration")
+    if ema_model is not None:
+        _validate_model_state(ema_model, saved_ema_state, name="EMA")
+    validate_dataloader_state(train_loader, checkpoint["dataloader_state"])
+    validate_rng_state(checkpoint["rng_state"])
+    return next_epoch
 
 
 def _checkpoint_payload(
@@ -882,25 +1036,25 @@ def run_training(
     start_epoch = 0
 
     if config.resume_from:
-        resume_checkpoint = torch.load(config.resume_from, map_location="cpu", weights_only=False)
-        start_epoch = _validate_checkpoint_header(resume_checkpoint, fingerprint, config.epochs)
-        _validate_model_state_shapes(model, resume_checkpoint["model_state_dict"], name="model")
-        _validate_model_state_shapes(
-            model,
-            resume_checkpoint["best_model_state_dict"],
-            name="best model",
+        resume_checkpoint = torch.load(config.resume_from, map_location="cpu", weights_only=True)
+        start_epoch = _validate_checkpoint_components(
+            resume_checkpoint,
+            fingerprint=fingerprint,
+            config=config,
+            model=model,
+            adam_optimizer=adam_optimizer,
+            scheduler=scheduler,
+            ising_optimizer=ising_optimizer,
+            ema_model=ema_model,
+            train_loader=train_loader,
         )
         model.load_state_dict(resume_checkpoint["model_state_dict"])
         adam_optimizer.load_state_dict(resume_checkpoint["adam_state_dict"])
         scheduler.load_state_dict(resume_checkpoint["scheduler_state_dict"])
         saved_ising_state = resume_checkpoint["ising_state_dict"]
-        if (ising_optimizer is None) != (saved_ising_state is None):
-            raise ValueError("Resume checkpoint Ising optimizer presence does not match mode")
         if ising_optimizer is not None:
             ising_optimizer.load_state_dict(saved_ising_state)
         saved_ema_state = resume_checkpoint["ema_state_dict"]
-        if (ema_model is None) != (saved_ema_state is None):
-            raise ValueError("Resume checkpoint EMA presence does not match configuration")
         if ema_model is not None:
             ema_model.load_state_dict(saved_ema_state)
         history = deepcopy(resume_checkpoint["history"])
@@ -1231,35 +1385,56 @@ def run_training(
         if epoch_checkpoint_callback is not None:
             epoch_checkpoint_callback(epoch + 1, Path(checkpoint_path))
 
+    completed_status = {
+        "stage": "completed",
+        "experiment_name": config.experiment_name,
+        "mode": config.mode,
+        "dataset": config.dataset,
+        "model_variant": config.model_variant,
+        "batch_size": config.batch_size,
+        "drop_last_train": config.drop_last_train,
+        "train_batches_per_epoch": len(train_loader),
+        "ising_step_interval": config.ising_step_interval if config.mode == "ising" else None,
+        "seed": config.seed,
+        "epochs": config.epochs,
+        "current_epoch": config.epochs,
+        "final_test_acc": history[-1]["test_acc"] if history else None,
+        "best_test_acc_so_far": best_test_acc if history else None,
+        "history_path": history_path,
+        "checkpoint_path": checkpoint_path,
+        "latest_checkpoint_path": latest_checkpoint_path,
+        "best_checkpoint_path": best_checkpoint_path,
+        "compile_requested": config.compile_model,
+        "compile_active": compile_active,
+        "compile_dynamic_effective": _effective_compile_dynamic(config) if config.compile_model else None,
+    }
+    _save_history(history, history_path)
+    _save_status(completed_status, config.status_path)
+    completed_checkpoint = _checkpoint_payload(
+        config=config,
+        fingerprint=fingerprint,
+        next_epoch=config.epochs,
+        model=model,
+        best_model_state_dict=best_model_state_dict,
+        best_test_acc=best_test_acc,
+        adam_optimizer=adam_optimizer,
+        scheduler=scheduler,
+        ising_optimizer=ising_optimizer,
+        ema_model=ema_model,
+        ema_update_step=ema_update_step,
+        loss_diagnostic_step_index=loss_diagnostic_step_index,
+        train_loader=train_loader,
+        history=history,
+    )
+    best_checkpoint = dict(completed_checkpoint)
+    best_checkpoint["model_state_dict"] = best_model_state_dict
+    _save_checkpoint(completed_checkpoint, checkpoint_path)
+    _save_checkpoint(completed_checkpoint, latest_checkpoint_path)
+    _save_checkpoint(best_checkpoint, best_checkpoint_path)
     _log(f"History saved to {history_path}")
+    _log(f"Checkpoint saved to {checkpoint_path}")
     _log(f"Latest checkpoint updated at {latest_checkpoint_path}")
     _log(f"Best checkpoint updated at {best_checkpoint_path}")
-    _save_status(
-        {
-            "stage": "completed",
-            "experiment_name": config.experiment_name,
-            "mode": config.mode,
-            "dataset": config.dataset,
-            "model_variant": config.model_variant,
-            "batch_size": config.batch_size,
-            "drop_last_train": config.drop_last_train,
-            "train_batches_per_epoch": len(train_loader),
-            "ising_step_interval": config.ising_step_interval if config.mode == "ising" else None,
-            "seed": config.seed,
-            "epochs": config.epochs,
-            "current_epoch": config.epochs,
-            "final_test_acc": history[-1]["test_acc"] if history else None,
-            "best_test_acc_so_far": best_test_acc if history else None,
-            "history_path": history_path,
-            "checkpoint_path": checkpoint_path,
-            "latest_checkpoint_path": latest_checkpoint_path,
-            "best_checkpoint_path": best_checkpoint_path,
-            "compile_requested": config.compile_model,
-            "compile_active": compile_active,
-            "compile_dynamic_effective": _effective_compile_dynamic(config) if config.compile_model else None,
-        },
-        config.status_path,
-    )
     if compute_profiler is not None:
         compute_profiler.close()
 
