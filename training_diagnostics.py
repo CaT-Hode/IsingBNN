@@ -3,12 +3,18 @@ from dataclasses import dataclass
 
 import torch
 
+from models.bnn import BinaryConv2d, BinaryLinear
 from solver.hybrid_optimizer import BinaryUpdateSnapshot
 from training_state import capture_rng_state, restore_rng_state
 
 
 def isolated_loss(model, criterion, data, target) -> float:
     training_flags = tuple((module, module.training) for module in model.modules())
+    binary_caches = tuple(
+        (module, module._fixed_weight)
+        for module in model.modules()
+        if isinstance(module, (BinaryConv2d, BinaryLinear))
+    )
     rng_state = capture_rng_state()
     try:
         model.eval()
@@ -19,6 +25,8 @@ def isolated_loss(model, criterion, data, target) -> float:
             model.train()
             for module, training in training_flags:
                 module.training = training
+            for module, fixed_weight in binary_caches:
+                module._fixed_weight = fixed_weight
         finally:
             restore_rng_state(rng_state)
 
@@ -35,6 +43,10 @@ def apply_snapshot(
             module = modules[update.name]
             source = update.old_weight if use_old else update.new_weight
             module.weight.copy_(source)
+            if isinstance(module, (BinaryConv2d, BinaryLinear)):
+                training = module.training
+                module.train()
+                module.training = training
 
 
 @dataclass(slots=True)
@@ -51,12 +63,19 @@ class LossDeltaTracker:
             raise ValueError("loss delta must be finite")
         return delta
 
+    @classmethod
+    def _updated_sum(cls, total: float, value: float) -> float:
+        updated = total + cls._finite_delta(value)
+        if not math.isfinite(updated):
+            raise ValueError("running loss delta sum must be finite")
+        return updated
+
     def add_current(self, value: float) -> None:
-        self.current_sum += self._finite_delta(value)
+        self.current_sum = self._updated_sum(self.current_sum, value)
         self.current_count += 1
 
     def add_next(self, value: float) -> None:
-        self.next_sum += self._finite_delta(value)
+        self.next_sum = self._updated_sum(self.next_sum, value)
         self.next_count += 1
 
     @staticmethod
