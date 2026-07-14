@@ -142,6 +142,21 @@ class DynamicTargetQUBOOptimizer:
             "accumulator_deadzone": self.accumulator_deadzone,
         }
 
+    def _accumulator_state_dict(self):
+        if self.accumulator_bits == 0:
+            return {}
+        accumulators = {}
+        for name, module in self._iter_binary_modules():
+            value = self._accumulators.get(name)
+            if value is None:
+                value = torch.zeros(
+                    self._accumulator_shape(module),
+                    dtype=torch.int8,
+                    device=module.weight.device,
+                )
+            accumulators[name] = value.detach().clone()
+        return accumulators
+
     def state_dict(self) -> dict[str, object]:
         return {
             "schema_version": 1,
@@ -158,10 +173,7 @@ class DynamicTargetQUBOOptimizer:
                 name: value.detach().clone()
                 for name, value in self._target_second_moment.items()
             },
-            "accumulators": {
-                name: value.detach().clone()
-                for name, value in self._accumulators.items()
-            },
+            "accumulators": self._accumulator_state_dict(),
             "layer_force_scales": copy.deepcopy(self.layer_force_scales),
             "layer_effective_gammas": copy.deepcopy(self.layer_effective_gammas),
             "solver": {
@@ -316,7 +328,7 @@ class DynamicTargetQUBOOptimizer:
             },
             "optimizer state",
         )
-        if state["schema_version"] != 1:
+        if type(state["schema_version"]) is not int or state["schema_version"] != 1:
             raise ValueError(
                 f"unsupported optimizer state schema_version: {state['schema_version']!r}"
             )
@@ -384,12 +396,21 @@ class DynamicTargetQUBOOptimizer:
             expected_dtype=torch.float32,
             shape_for_module=self._target_second_moment_shape,
         )
+        accumulator_state = self._require_state_mapping(
+            state["accumulators"], "accumulator"
+        )
+        expected_accumulator_layers = (
+            binary_layers if self.accumulator_bits == 4 else {}
+        )
         accumulators = self._validate_layer_tensor_state(
-            state["accumulators"],
+            accumulator_state,
             binary_layers,
             label="accumulator",
             expected_dtype=torch.int8,
             shape_for_module=self._accumulator_shape,
+        )
+        self._require_state_keys(
+            accumulator_state, expected_accumulator_layers, "accumulator"
         )
         layer_force_scales = self._validate_layer_summary_state(
             state["layer_force_scales"], binary_layers, "layer_force_scales"

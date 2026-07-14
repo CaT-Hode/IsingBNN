@@ -118,6 +118,61 @@ def test_ising_optimizer_state_rejects_control_mismatch():
         disabled.load_state_dict(source.state_dict())
 
 
+def test_ising_optimizer_state_materializes_zero_accumulator_for_every_layer():
+    model = nn.Sequential(
+        BinaryLinear(3, 2, bias=False),
+        BinaryLinear(2, 1, bias=False),
+    )
+    opt = DynamicTargetQUBOOptimizer(model, _StateSolver(), accumulator_bits=4)
+
+    accumulators = opt.state_dict()["accumulators"]
+
+    assert set(accumulators) == {"0", "1"}
+    assert torch.equal(accumulators["0"], torch.zeros(2, 3, dtype=torch.int8))
+    assert torch.equal(accumulators["1"], torch.zeros(1, 2, dtype=torch.int8))
+
+
+def test_ising_optimizer_state_rejects_empty_four_bit_accumulator_map():
+    opt = _linear_optimizer(accumulator_bits=4)
+    state = opt.state_dict()
+    state["accumulators"] = {}
+
+    with pytest.raises(ValueError, match="accumulator keys"):
+        opt.load_state_dict(state)
+
+
+def test_ising_optimizer_state_rejects_partial_four_bit_accumulator_map():
+    model = nn.Sequential(
+        BinaryLinear(3, 2, bias=False),
+        BinaryLinear(2, 1, bias=False),
+    )
+    opt = DynamicTargetQUBOOptimizer(model, _StateSolver(), accumulator_bits=4)
+    state = opt.state_dict()
+    state["accumulators"] = {"0": torch.zeros(2, 3, dtype=torch.int8)}
+
+    with pytest.raises(ValueError, match="accumulator keys"):
+        opt.load_state_dict(state)
+
+
+def test_ising_optimizer_state_requires_empty_accumulator_map_when_disabled():
+    opt = _linear_optimizer(accumulator_bits=0)
+    state = opt.state_dict()
+    assert state["accumulators"] == {}
+    state["accumulators"] = {"0": torch.zeros(2, 3, dtype=torch.int8)}
+
+    with pytest.raises(ValueError, match="accumulator keys"):
+        opt.load_state_dict(state)
+
+
+def test_ising_optimizer_state_rejects_boolean_schema_version():
+    opt = _linear_optimizer()
+    state = opt.state_dict()
+    state["schema_version"] = True
+
+    with pytest.raises(ValueError, match="schema_version"):
+        opt.load_state_dict(state)
+
+
 @pytest.mark.parametrize(
     ("section", "value", "message"),
     [
