@@ -59,6 +59,8 @@ class StudyCase:
             raise ValueError(f"Unsupported mode: {self.mode}")
         if self.quant_method not in {"none", "int_sym_augmented"}:
             raise ValueError(f"Unsupported quant_method: {self.quant_method}")
+        if type(self.accumulator_bits) is not int:
+            raise ValueError("accumulator_bits must be a built-in int")
         if self.accumulator_bits not in {0, 4}:
             raise ValueError("accumulator_bits must be 0 or 4")
 

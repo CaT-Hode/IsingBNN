@@ -43,6 +43,10 @@ def case_signature(case):
     )
 
 
+class IntSubclass(int):
+    pass
+
+
 def test_study_case_is_frozen_slotted_and_has_a_canonical_name():
     case = StudyCase(
         phase="phase1",
@@ -352,6 +356,65 @@ def test_classic_case_rejects_noncanonical_public_controls(changes):
 
     with pytest.raises(ValueError, match="classic cases require"):
         replace(classic, **changes)
+
+
+@pytest.mark.parametrize(
+    "accumulator_bits",
+    (False, True, 0.0, 4.0, "0", "4", IntSubclass(0), IntSubclass(4)),
+    ids=(
+        "false",
+        "true",
+        "float-zero",
+        "float-four",
+        "string-zero",
+        "string-four",
+        "int-subclass-zero",
+        "int-subclass-four",
+    ),
+)
+def test_accumulator_bits_rejects_every_non_builtin_int(accumulator_bits):
+    with pytest.raises(ValueError, match="accumulator_bits must be a built-in int"):
+        StudyCase(
+            phase="phase1",
+            mode="ising",
+            quant_method="int_sym_augmented",
+            accumulator_bits=accumulator_bits,
+            accumulator_mu=0.25,
+            update_prob=0.5,
+            sweeps=4,
+            epochs=5,
+            seed=2026,
+        )
+
+
+@pytest.mark.parametrize(
+    "accumulator_bits",
+    (False, 0.0),
+    ids=("false", "float-zero"),
+)
+def test_non_builtin_zero_bits_cannot_alias_canonical_classic(accumulator_bits):
+    classic = build_phase0_cases(epochs=2, seed=2026)[0]
+
+    with pytest.raises(ValueError, match="accumulator_bits must be a built-in int"):
+        replace(classic, accumulator_bits=accumulator_bits)
+
+
+@pytest.mark.parametrize("accumulator_bits", (0, 4))
+def test_accumulator_bits_accepts_exact_builtin_zero_and_four(accumulator_bits):
+    case = StudyCase(
+        phase="phase1",
+        mode="ising",
+        quant_method="int_sym_augmented",
+        accumulator_bits=accumulator_bits,
+        accumulator_mu=0.25,
+        update_prob=0.5,
+        sweeps=4,
+        epochs=5,
+        seed=2026,
+    )
+
+    assert case.accumulator_bits == accumulator_bits
+    assert type(case.accumulator_bits) is int
 
 
 def test_case_normalizes_semantically_equivalent_negative_zero():
