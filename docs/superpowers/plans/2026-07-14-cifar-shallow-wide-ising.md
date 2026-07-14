@@ -1330,3 +1330,7 @@ git commit -m "docs: report shallow-wide Ising study"
 - After Task 10: Phase 2 may use only a validated Phase 1 selection with source-row fingerprints.
 - After Task 11: Phase 3 may add the 100-sweep cohort only when the recorded exact gate passes.
 - After Task 12: completion requires full tests, source compilation, clean diff check, unchanged legacy hash, report-number audit, and final branch review.
+
+## Execution status (2026-07-15)
+
+Task 12 completed on the dedicated branch. Phase 3 produced 12/12 matched rows with zero failures; the absolute-accuracy condition passed and the <=8 pp gap condition did not. The final report is `docs/CIFAR_Shallow_Wide_Ising_Report.md`. Verification passed with 277 tests, tracked-source compilation, `git diff --check`, unchanged legacy formal50 SHA-256, and an independent report-number audit.
