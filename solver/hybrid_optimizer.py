@@ -44,6 +44,9 @@ class DynamicTargetQUBOOptimizer:
         int_mac_beta_multiplier=1.0,
         coupling_quant_method="none",
         coupling_quant_bits=8,
+        accumulator_bits: int = 0,
+        accumulator_mu: float = 0.25,
+        accumulator_deadzone: float = 0.25,
     ):
         self.model = model
         self.ising_solver = ising_solver
@@ -51,6 +54,16 @@ class DynamicTargetQUBOOptimizer:
         self.gamma = float(0.0 if gamma is None else gamma)
         if self.gamma < 0.0:
             raise ValueError("gamma must be non-negative")
+        if accumulator_bits not in {0, 4}:
+            raise ValueError("accumulator_bits must be 0 or 4")
+        self.accumulator_bits = int(accumulator_bits)
+        self.accumulator_mu = float(accumulator_mu)
+        if not math.isfinite(self.accumulator_mu) or self.accumulator_mu < 0.0:
+            raise ValueError("accumulator_mu must be finite and non-negative")
+        self.accumulator_deadzone = float(accumulator_deadzone)
+        if not math.isfinite(self.accumulator_deadzone) or not 0.0 <= self.accumulator_deadzone < 1.0:
+            raise ValueError("accumulator_deadzone must be finite and in [0, 1)")
+        self._accumulators = {}
         self.target_ema_decay = float(target_ema_decay)
         if not 0.0 <= self.target_ema_decay < 1.0:
             raise ValueError("target_ema_decay must be in [0, 1)")
@@ -516,6 +529,11 @@ class DynamicTargetQUBOOptimizer:
         solver_mac = K * d_ext * d_ext * (1 + 2 * sweeps)
         pbit_element_ops = K * d_ext * sweeps
         j_aug_memory_writes = K * d_ext * d_ext
+        j_aug_elements = K * d_ext * d_ext
+        logical_bytes_per_element = (
+            4 if self.coupling_quant_method == "none" else math.ceil(self.coupling_quant_bits / 8)
+        )
+        j_aug_logical_bytes = j_aug_elements * logical_bytes_per_element
         quant_element_ops = D * D + K * D
         accumulator = self._compute_epoch.setdefault(layer_name, {"count": 0})
         accumulator["count"] += 1
@@ -530,6 +548,8 @@ class DynamicTargetQUBOOptimizer:
             "ising_solver_mac": solver_mac,
             "ising_pbit_element_ops": pbit_element_ops,
             "ising_j_aug_memory_writes": j_aug_memory_writes,
+            "ising_j_aug_elements": j_aug_elements,
+            "ising_j_aug_logical_bytes": j_aug_logical_bytes,
             "ising_quant_element_ops_proxy": quant_element_ops,
         }.items():
             accumulator[key] = accumulator.get(key, 0.0) + float(value)
@@ -763,13 +783,97 @@ class DynamicTargetQUBOOptimizer:
             raise ValueError("cannot build convolutional QUBO from an empty batch")
         return gram_sum / row_count, -2.0 * (cross_sum / row_count).t()
 
+    @staticmethod
+    def _gradient_residual(J, H, W_old_bin) -> torch.Tensor:
+        return H + 2.0 * (J @ W_old_bin.t()).t()
+
     def _apply_hamming_field(self, J, H, W_old_bin):
-        h_grad = H + 2.0 * (J @ W_old_bin.t()).t()
+        h_grad = self._gradient_residual(J, H, W_old_bin)
         residual_rms = torch.sqrt(
             h_grad.detach().float().square().mean(dim=1, keepdim=True)
         )
         effective_gamma = self.gamma * residual_rms
         return H - effective_gamma.to(H.dtype) * W_old_bin, effective_gamma
+
+    def _accumulate_votes(
+        self,
+        layer_name,
+        residual,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        residual_rms = torch.sqrt(
+            residual.detach().float().square().mean(dim=1, keepdim=True)
+        )
+        normalized = residual / residual_rms.clamp_min(torch.finfo(residual_rms.dtype).tiny)
+        vote = torch.where(
+            normalized.abs() >= self.accumulator_deadzone,
+            -torch.sign(normalized),
+            torch.zeros_like(normalized),
+        ).to(torch.int8)
+        state = self._accumulators.get(layer_name)
+        if state is None or state.shape != vote.shape or state.device != vote.device:
+            state = torch.zeros_like(vote, dtype=torch.int8)
+        state = (state.to(torch.int16) + vote.to(torch.int16)).clamp(-7, 7).to(torch.int8)
+        self._accumulators[layer_name] = state
+        return state, vote, residual_rms
+
+    def _apply_memory_fields(
+        self,
+        layer_name,
+        J,
+        H,
+        W_old_bin,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict]:
+        residual = self._gradient_residual(J, H, W_old_bin)
+        if self.accumulator_bits == 4:
+            state, vote, residual_rms = self._accumulate_votes(layer_name, residual)
+        else:
+            residual_rms = torch.sqrt(
+                residual.detach().float().square().mean(dim=1, keepdim=True)
+            )
+            state = torch.zeros_like(residual, dtype=torch.int8)
+            vote = state
+
+        effective_gamma = self.gamma * residual_rms
+        H_total = H - effective_gamma.to(H.dtype) * W_old_bin
+        if self.accumulator_bits == 4:
+            accumulator_field = (
+                -self.accumulator_mu * residual_rms * state.to(residual_rms.dtype) / 7.0
+            )
+            H_total = H_total + accumulator_field.to(H.dtype)
+
+        nonzero_vote = vote != 0
+        nonzero_vote_count = int(nonzero_vote.sum().item())
+        if nonzero_vote_count:
+            vote_sign_agreement = (
+                (torch.sign(state.to(torch.float32)) == vote.to(torch.float32))[nonzero_vote]
+                .float()
+                .mean()
+                .item()
+            )
+        else:
+            vote_sign_agreement = 0.0
+        metrics = {
+            "mean_abs": state.float().abs().mean().item(),
+            "saturation_rate": (state.abs() == 7).float().mean().item(),
+            "nonzero_vote_rate": nonzero_vote.float().mean().item(),
+            "vote_sign_agreement": vote_sign_agreement,
+        }
+        return H_total, effective_gamma, metrics
+
+    def _reset_changed_accumulator(self, layer_name, old_weight, new_weight) -> float:
+        state = self._accumulators.get(layer_name)
+        if self.accumulator_bits == 0 or state is None:
+            return 0.0
+        changed = old_weight.to(device=state.device) != new_weight.to(device=state.device)
+        if changed.shape != state.shape:
+            self._accumulators[layer_name] = torch.zeros_like(
+                new_weight,
+                dtype=torch.int8,
+                device=state.device,
+            )
+            return 1.0
+        self._accumulators[layer_name] = torch.where(changed, torch.zeros_like(state), state)
+        return changed.float().mean().item()
 
     def _solve_ising_tensor(
         self,
@@ -782,6 +886,7 @@ class DynamicTargetQUBOOptimizer:
         diagnostics=False,
         int_mac_diagnostics=False,
         int_mac_meta=None,
+        memory_metrics=None,
     ):
         kwargs = {
             "init_states": init_states,
@@ -793,19 +898,30 @@ class DynamicTargetQUBOOptimizer:
             kwargs["int_mac_meta"] = int_mac_meta
         result = self.ising_solver.solve_batch(J_aug, **kwargs)
         diagnostic_payload = getattr(self.ising_solver, "last_diagnostics", None)
+        reset_rate = 0.0
+        if memory_metrics is not None:
+            reset_rate = self._reset_changed_accumulator(layer_name, init_states, result)
         if diagnostics:
             accepted_hamming_distance = (
                 result.to(device=init_states.device) != init_states
             ).float().mean(dim=1).mean()
             diagnostic_payload = dict(diagnostic_payload or {})
             diagnostic_payload["accepted_hamming_distance"] = accepted_hamming_distance
+            if memory_metrics is not None:
+                diagnostic_payload.update(
+                    accumulator_mean_abs=memory_metrics["mean_abs"],
+                    accumulator_saturation_rate=memory_metrics["saturation_rate"],
+                    accumulator_nonzero_vote_rate=memory_metrics["nonzero_vote_rate"],
+                    accumulator_vote_sign_agreement=memory_metrics["vote_sign_agreement"],
+                    accumulator_reset_rate=reset_rate,
+                )
         self._record_diagnostics(layer_name, diagnostic_payload)
         self._record_int_mac_diagnostics(layer_name, getattr(self.ising_solver, "last_int_mac_diagnostics", None))
         return result.to(dtype=torch.float32, device=dev)
 
-    def _quantize_couplings(self, J, H, layer_name, *, int_mac_diagnostics=False):
+    def _quantize_couplings(self, J_aug, layer_name, *, int_mac_diagnostics=False):
         result = quantize_augmented_couplings(
-            augment_couplings(J, H),
+            J_aug,
             method=self.coupling_quant_method,
             bits=self.coupling_quant_bits,
         )
@@ -869,10 +985,15 @@ class DynamicTargetQUBOOptimizer:
         int_mac_diagnostics=False,
     ):
         W_old_bin = self._sign_no_zero(W_old_flat)
-        H, effective_gamma = self._apply_hamming_field(J, H, W_old_bin)
+        H, effective_gamma, memory_metrics = self._apply_memory_fields(layer_name, J, H, W_old_bin)
         if layer_name is not None:
             self.layer_effective_gammas[layer_name] = self._rms_summary(effective_gamma)
-        J_aug, int_meta = self._quantize_couplings(J, H, layer_name, int_mac_diagnostics=int_mac_diagnostics)
+        J_aug_complete = augment_couplings(J, H)
+        J_aug, int_meta = self._quantize_couplings(
+            J_aug_complete,
+            layer_name,
+            int_mac_diagnostics=int_mac_diagnostics,
+        )
         fixed_spin = torch.ones(W_old_bin.shape[0], 1, dtype=W_old_bin.dtype, device=W_old_bin.device)
         initial_state_aug = torch.cat([W_old_bin, fixed_spin], dim=1)
         initial_force = -2.0 * torch.bmm(
@@ -895,6 +1016,7 @@ class DynamicTargetQUBOOptimizer:
             diagnostics=diagnostics,
             int_mac_diagnostics=int_mac_diagnostics and int_meta is not None,
             int_mac_meta=int_meta,
+            memory_metrics=memory_metrics,
         )
         return result.reshape(output_shape)
 

@@ -391,6 +391,110 @@ def test_hamming_field_uses_gradient_residual_per_channel():
     assert torch.allclose(actual, H - expected * w_old)
 
 
+def test_four_bit_accumulator_votes_cancel_saturate_and_respect_deadzone():
+    opt = DynamicTargetQUBOOptimizer(
+        torch.nn.Sequential(),
+        _CaptureSolver(),
+        accumulator_bits=4,
+        accumulator_mu=0.25,
+        accumulator_deadzone=0.25,
+    )
+    residual = torch.tensor([[4.0, 0.0, -4.0, 0.5]])
+
+    for _ in range(10):
+        state, vote, _ = opt._accumulate_votes("layer", residual)
+
+    assert state.dtype == torch.int8
+    assert state.tolist() == [[-7, 0, 7, 0]]
+    assert vote.tolist() == [[-1, 0, 1, 0]]
+
+    state, _, _ = opt._accumulate_votes("layer", -residual)
+    assert state.tolist() == [[-6, 0, 6, 0]]
+
+
+def test_accumulator_and_hamming_use_the_same_unregularized_residual():
+    opt = DynamicTargetQUBOOptimizer(
+        torch.nn.Sequential(),
+        _CaptureSolver(),
+        gamma=0.1,
+        accumulator_bits=4,
+        accumulator_mu=0.25,
+        accumulator_deadzone=0.0,
+    )
+    J = torch.tensor([[2.0, 0.5], [0.5, 1.0]])
+    old = torch.tensor([[1.0, -1.0]])
+    residual = torch.tensor([[3.0, -4.0]])
+    H = residual - 2.0 * (J @ old.t()).t()
+
+    actual, effective_gamma, metrics = opt._apply_memory_fields("layer", J, H, old)
+
+    rms = torch.sqrt(residual.square().mean(dim=1, keepdim=True))
+    expected_state = torch.tensor([[-1, 1]], dtype=torch.int8)
+    expected_acc = -0.25 * rms * expected_state / 7.0
+    expected = H - 0.1 * rms * old + expected_acc
+    assert torch.allclose(actual, expected)
+    assert torch.allclose(effective_gamma, 0.1 * rms)
+    assert metrics["nonzero_vote_rate"] == pytest.approx(1.0)
+
+
+def test_changed_bits_reset_and_unchanged_bits_persist():
+    opt = DynamicTargetQUBOOptimizer(
+        torch.nn.Sequential(),
+        _CaptureSolver(),
+        accumulator_bits=4,
+    )
+    opt._accumulators["layer"] = torch.tensor([[3, -2, 1]], dtype=torch.int8)
+
+    rate = opt._reset_changed_accumulator(
+        "layer",
+        torch.tensor([[1.0, -1.0, 1.0]]),
+        torch.tensor([[-1.0, -1.0, 1.0]]),
+    )
+
+    assert opt._accumulators["layer"].tolist() == [[0, -2, 1]]
+    assert rate == pytest.approx(1 / 3)
+
+
+@pytest.mark.parametrize(
+    ("keyword", "value", "message"),
+    [
+        ("accumulator_bits", 3, "accumulator_bits must be 0 or 4"),
+        ("accumulator_mu", -0.1, "accumulator_mu must be finite and non-negative"),
+        ("accumulator_mu", float("inf"), "accumulator_mu must be finite and non-negative"),
+        ("accumulator_deadzone", -0.1, "accumulator_deadzone must be finite and in [0, 1)"),
+        ("accumulator_deadzone", 1.0, "accumulator_deadzone must be finite and in [0, 1)"),
+    ],
+)
+def test_accumulator_constructor_validation(keyword, value, message):
+    with pytest.raises(ValueError, match=message.replace("[", r"\[").replace(")", r"\)")):
+        DynamicTargetQUBOOptimizer(
+            torch.nn.Sequential(),
+            _CaptureSolver(),
+            **{keyword: value},
+        )
+
+
+def test_disabled_accumulator_preserves_hamming_field_bit_for_bit():
+    opt = DynamicTargetQUBOOptimizer(
+        torch.nn.Sequential(),
+        _CaptureSolver(),
+        gamma=0.5,
+        accumulator_bits=0,
+    )
+    J = torch.tensor([[2.0, 0.5], [0.5, 1.0]])
+    old = torch.tensor([[1.0, -1.0], [-1.0, -1.0]])
+    residual = torch.tensor([[3.0, 4.0], [0.0, 2.0]])
+    H = residual - 2.0 * (J @ old.t()).t()
+
+    expected_h, expected_gamma = opt._apply_hamming_field(J, H, old)
+    actual_h, actual_gamma, metrics = opt._apply_memory_fields("layer", J, H, old)
+
+    assert torch.equal(actual_h, expected_h)
+    assert torch.equal(actual_gamma, expected_gamma)
+    assert metrics["nonzero_vote_rate"] == 0.0
+    assert opt._accumulators == {}
+
+
 @pytest.mark.parametrize("coupling_method", ["int_sym_augmented", "none"])
 def test_hamming_trust_region_sends_complete_augmented_couplings_to_solver(coupling_method):
     layer = BinaryLinear(2, 2, bias=False)
@@ -418,9 +522,7 @@ def test_hamming_trust_region_sends_complete_augmented_couplings_to_solver(coupl
     Z_tilde = optimizer._binary_target("0", layer, X, dZ, layer.weight.detach())
     J = optimizer._gram_matrix(X)
     H = optimizer._qubo_bias(X, Z_tilde)
-    h_grad = H + 2.0 * (J @ W_old_bin.t()).t()
-    effective_gamma = 0.25 * torch.sqrt(h_grad.square().mean(dim=1, keepdim=True))
-    expected_h = H - effective_gamma * W_old_bin
+    expected_h, effective_gamma, _ = optimizer._apply_memory_fields("0", J, H, W_old_bin)
     expected_aug = quantization.augment_couplings(J, expected_h)
     expected_solver_input = quantization.quantize_augmented_couplings(
         expected_aug,
@@ -431,12 +533,75 @@ def test_hamming_trust_region_sends_complete_augmented_couplings_to_solver(coupl
     optimizer.step()
 
     assert torch.allclose(solver.calls[0]["J_aug"], expected_solver_input)
+    quant_stats = optimizer.flush_quantization_stats()["0"]
+    expected_element_ops = 0 if coupling_method == "none" else expected_aug.numel()
+    assert quant_stats["quantized_element_ops"] == expected_element_ops
     summary = optimizer.state_summary()["effective_gamma"]["0"]
     assert summary == pytest.approx({
         "mean": effective_gamma.mean().item(),
         "min": effective_gamma.min().item(),
         "max": effective_gamma.max().item(),
     })
+
+
+def test_accumulator_diagnostics_merge_into_one_solver_record():
+    layer = BinaryLinear(2, 1, bias=False)
+    with torch.no_grad():
+        layer.weight.copy_(torch.tensor([[1.0, -1.0]]))
+        layer.scale.fill_(1.0)
+    layer.set_direct(True)
+    optimizer = DynamicTargetQUBOOptimizer(
+        torch.nn.Sequential(layer),
+        _CaptureSolver(),
+        gamma=0.1,
+        accumulator_bits=4,
+        accumulator_mu=0.25,
+        accumulator_deadzone=0.0,
+        diagnostics=True,
+        force_scale_mode="none",
+    )
+    J = torch.tensor([[2.0, 0.5], [0.5, 1.0]])
+    H = torch.tensor([[1.0, -2.0]])
+
+    optimizer._solve_direct_binary_couplings(
+        J,
+        H,
+        layer.weight.detach(),
+        layer,
+        torch.device("cpu"),
+        layer.weight.shape,
+        sample_count=3,
+        layer_name="0",
+        diagnostics=True,
+    )
+
+    diagnostics = optimizer.flush_diagnostics()["0"]
+    assert diagnostics["num_records"] == 1
+    assert diagnostics["accumulator_mean_abs"] > 0.0
+    assert diagnostics["accumulator_saturation_rate"] == 0.0
+    assert diagnostics["accumulator_nonzero_vote_rate"] == 1.0
+    assert diagnostics["accumulator_vote_sign_agreement"] == 1.0
+    assert diagnostics["accumulator_reset_rate"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("method", "expected_bytes_per_element"),
+    [("none", 4), ("int_sym_augmented", 1)],
+)
+def test_compute_proxy_records_complete_augmented_storage(method, expected_bytes_per_element):
+    optimizer = DynamicTargetQUBOOptimizer(
+        torch.nn.Sequential(),
+        _CaptureSolver(),
+        coupling_quant_method=method,
+        coupling_quant_bits=8,
+    )
+
+    optimizer._record_compute_proxy("layer", M=5, D=2, K=3, sweeps=4)
+
+    stats = optimizer.flush_compute_stats()["layer"]
+    expected_elements = 3 * (2 + 1) ** 2
+    assert stats["ising_j_aug_elements"] == expected_elements
+    assert stats["ising_j_aug_logical_bytes"] == expected_elements * expected_bytes_per_element
 
 
 def test_per_channel_ema_rms_linear_and_conv_recurrence():
