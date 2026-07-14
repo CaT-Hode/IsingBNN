@@ -75,6 +75,9 @@ def test_train_and_test_smoke(tmp_path):
     assert checkpoint["dataset"] == "mnist"
     assert checkpoint["mode"] == "classic"
     assert checkpoint["best_model_state_dict"] is not None
+    assert history[0]["trajectory_fingerprint"] == checkpoint[
+        "trajectory_fingerprint"
+    ]["sha256"]
 
     test_result = _run(
         "test",

@@ -1457,6 +1457,7 @@ def run_training(
             ising_step_total_sec=ising_step_total_sec,
             device=device,
         ))
+        history[-1]["trajectory_fingerprint"] = fingerprint["sha256"]
 
         is_new_best = raw_test_acc > best_test_acc
         if is_new_best:

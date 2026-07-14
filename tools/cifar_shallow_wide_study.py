@@ -23,6 +23,18 @@ PHASE_DIAGNOSTIC_INTERVALS = {
 }
 
 
+def inspect_phase0_model_contract() -> dict[str, int]:
+    from models.bnn import BinaryConv2d, CIFARShallowWideBNN
+
+    model = CIFARShallowWideBNN()
+    return {
+        "total_parameters": sum(parameter.numel() for parameter in model.parameters()),
+        "binary_convolutions": sum(
+            isinstance(module, BinaryConv2d) for module in model.modules()
+        ),
+    }
+
+
 def _number_token(value: float) -> str:
     normalized = 0.0 if float(value) == 0.0 else float(value)
     return struct.pack(">d", normalized).hex()
@@ -150,6 +162,103 @@ def _max_late_drop(values: Sequence[float]) -> float:
     )
 
 
+def _complete_j_aug_evidence(
+    case: "StudyCase",
+    history: Sequence[Mapping[str, object]],
+) -> bool | None:
+    if case.mode != "ising":
+        return None
+    observed = False
+    logical_bytes_per_element = 4 if case.quant_method == "none" else 1
+    for epoch in history:
+        compute = epoch.get("ising_compute_stats")
+        quantization = epoch.get("ising_quantization_stats")
+        if (
+            not isinstance(compute, Mapping)
+            or not compute
+            or not isinstance(quantization, Mapping)
+            or set(compute) != set(quantization)
+        ):
+            return False
+        for layer_name, compute_payload in compute.items():
+            quant_payload = quantization.get(layer_name)
+            if not isinstance(compute_payload, Mapping) or not isinstance(
+                quant_payload, Mapping
+            ):
+                return False
+            records = compute_payload.get("num_records")
+            width = compute_payload.get("D")
+            channels = compute_payload.get("K")
+            if (
+                type(records) is not int
+                or records <= 0
+                or type(width) is not int
+                or width <= 0
+                or type(channels) is not int
+                or channels <= 0
+            ):
+                return False
+            expected_elements = records * channels * (width + 1) ** 2
+            elements = _finite_history_value(
+                compute_payload.get("ising_j_aug_elements"),
+                name=f"ising_compute_stats.{layer_name}.ising_j_aug_elements",
+            )
+            logical_bytes = _finite_history_value(
+                compute_payload.get("ising_j_aug_logical_bytes"),
+                name=(
+                    f"ising_compute_stats.{layer_name}."
+                    "ising_j_aug_logical_bytes"
+                ),
+            )
+            quantized_ops = _finite_history_value(
+                quant_payload.get("quantized_element_ops"),
+                name=(
+                    f"ising_quantization_stats.{layer_name}."
+                    "quantized_element_ops"
+                ),
+            )
+            expected_quantized_ops = (
+                0 if case.quant_method == "none" else expected_elements
+            )
+            if (
+                elements != expected_elements
+                or logical_bytes != expected_elements * logical_bytes_per_element
+                or quant_payload.get("source") != "augmented_fixed_spin"
+                or quant_payload.get("method") != case.quant_method
+                or quantized_ops != expected_quantized_ops
+            ):
+                return False
+            observed = True
+    return observed
+
+
+def _post_clip_target_rms(
+    history: Sequence[Mapping[str, object]],
+) -> tuple[float | None, int]:
+    maximum: float | None = None
+    count = 0
+    for epoch in history:
+        state = epoch.get("ising_optimizer_state")
+        if not isinstance(state, Mapping):
+            continue
+        layer_summaries = state.get("target_step_rms")
+        if not isinstance(layer_summaries, Mapping):
+            continue
+        for layer_name, summary in layer_summaries.items():
+            if not isinstance(summary, Mapping):
+                raise ValueError(
+                    f"History contains invalid target_step_rms.{layer_name}"
+                )
+            for key in ("mean", "min", "max"):
+                _finite_history_value(
+                    summary.get(key), name=f"target_step_rms.{layer_name}.{key}"
+                )
+            layer_max = float(summary["max"])
+            maximum = layer_max if maximum is None else max(maximum, layer_max)
+            count += 1
+    return maximum, count
+
+
 def summarize_history(
     case: "StudyCase",
     history: Sequence[Mapping[str, object]],
@@ -242,6 +351,10 @@ def summarize_history(
         container_key="ising_diagnostics",
         metric_key="accumulator_reset_rate",
     )
+    max_post_clip_target_rms, post_clip_target_rms_count = (
+        _post_clip_target_rms(history) if case.mode == "ising" else (None, 0)
+    )
+    complete_j_aug_evidence = _complete_j_aug_evidence(case, history)
     if case.mode == "ising" and (
         accepted_records == 0
         or proposal_records == 0
@@ -315,6 +428,9 @@ def summarize_history(
         "mean_accumulator_abs": accumulator_mean_abs,
         "mean_accumulator_saturation_rate": accumulator_saturation,
         "mean_accumulator_reset_rate": accumulator_reset,
+        "complete_j_aug_evidence": complete_j_aug_evidence,
+        "post_clip_target_rms_count": post_clip_target_rms_count,
+        "max_post_clip_target_rms": max_post_clip_target_rms,
         "quantized_element_ops": _history_sum(
             history,
             container_key="ising_quantization_stats",
@@ -339,6 +455,146 @@ def summarize_history(
             and proposal_flip is not None
             and proposal_flip > 0.0
         ),
+    }
+
+
+def evaluate_phase0_gate(
+    rows: Sequence[Mapping[str, object]],
+    *,
+    model_contract: Mapping[str, object] | None = None,
+) -> dict:
+    contract = (
+        inspect_phase0_model_contract()
+        if model_contract is None
+        else dict(model_contract)
+    )
+    total_parameters = contract.get("total_parameters")
+    binary_convolutions = contract.get("binary_convolutions")
+    if total_parameters != 284_464:
+        raise ValueError(
+            f"Phase 0 model parameter count must be 284464, got {total_parameters}"
+        )
+    if binary_convolutions != 8:
+        raise ValueError(
+            f"Phase 0 binary convolution count must be 8, got {binary_convolutions}"
+        )
+    if len(rows) != 3:
+        raise ValueError(f"Phase 0 requires exactly 3 rows, got {len(rows)}")
+
+    expected_variants = {"classic", "no_accumulator_low", "accumulator_low"}
+    variants = {row.get("variant") for row in rows}
+    if variants != expected_variants:
+        raise ValueError(f"Phase 0 variants are invalid: {sorted(map(str, variants))}")
+    rows_by_variant = {str(row["variant"]): row for row in rows}
+    expected_configs = {
+        "classic": {
+            "mode": "classic",
+            "quant_method": "none",
+            "accumulator_bits": 0,
+            "accumulator_mu": 0.0,
+            "update_prob": 1.0,
+            "sweeps": 1,
+        },
+        "no_accumulator_low": {
+            "mode": "ising",
+            "quant_method": "int_sym_augmented",
+            "accumulator_bits": 0,
+            "accumulator_mu": 0.0,
+            "update_prob": 0.5,
+            "sweeps": 4,
+        },
+        "accumulator_low": {
+            "mode": "ising",
+            "quant_method": "int_sym_augmented",
+            "accumulator_bits": 4,
+            "accumulator_mu": 0.25,
+            "update_prob": 0.5,
+            "sweeps": 4,
+        },
+    }
+    for variant, expected in expected_configs.items():
+        row = rows_by_variant[variant]
+        if any(row.get(key) != value for key, value in expected.items()):
+            raise ValueError(f"Phase 0 {variant} configuration is invalid")
+    if {row.get("epochs") for row in rows} != {2}:
+        raise ValueError("Phase 0 requires exactly two target epochs")
+    if len({row.get("seed") for row in rows}) != 1:
+        raise ValueError("Phase 0 cases must use one matched seed")
+
+    memory_ratios: dict[str, float] = {}
+    for row in rows:
+        name = row.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("Phase 0 row is missing name")
+        if row.get("phase") != "phase0":
+            raise ValueError(f"Phase 0 row has wrong phase: {name}")
+        if row.get("complete") is not True or row.get("fingerprint_valid") is not True:
+            raise ValueError(f"Phase 0 row is incomplete or fingerprint-invalid: {name}")
+        _finite_float(row.get("final_test_acc"), name=f"{name}.final_test_acc")
+        _finite_float(row.get("final_train_loss"), name=f"{name}.final_train_loss")
+
+        quantized_ops = _finite_float(
+            row.get("quantized_element_ops"), name=f"{name}.quantized_element_ops"
+        )
+        quant_method = row.get("quant_method")
+        if quant_method == "int_sym_augmented" and quantized_ops <= 0.0:
+            raise ValueError(f"Phase 0 INT8 row has zero quantized operations: {name}")
+        if quant_method == "none" and quantized_ops != 0.0:
+            raise ValueError(
+                f"Phase 0 unquantized row has nonzero quantized operations: {name}"
+            )
+
+        if row.get("mode") == "ising":
+            if row.get("complete_j_aug_evidence") is not True:
+                raise ValueError(f"Phase 0 row lacks complete J_aug evidence: {name}")
+            post_clip_count = row.get("post_clip_target_rms_count")
+            if type(post_clip_count) is not int or post_clip_count <= 0:
+                raise ValueError(f"Phase 0 row lacks post-clip RMS evidence: {name}")
+            max_post_clip = _finite_float(
+                row.get("max_post_clip_target_rms"),
+                name=f"{name}.max_post_clip_target_rms",
+            )
+            if max_post_clip < 0.0 or max_post_clip > 0.25 + 1e-7:
+                raise ValueError(f"Phase 0 post-clip RMS is outside [0, 0.25]: {name}")
+            for metric, label in (
+                ("mean_accumulator_saturation_rate", "saturation"),
+                ("mean_accumulator_reset_rate", "reset"),
+            ):
+                value = _finite_float(row.get(metric), name=f"{name}.{metric}")
+                if not 0.0 <= value <= 1.0:
+                    raise ValueError(
+                        f"Phase 0 accumulator {label} diagnostic is outside [0, 1]: {name}"
+                    )
+
+        allocated = _finite_float(
+            row.get("peak_memory_allocated_mb"),
+            name=f"{name}.peak_memory_allocated_mb",
+        )
+        reserved = _finite_float(
+            row.get("peak_memory_reserved_mb"),
+            name=f"{name}.peak_memory_reserved_mb",
+        )
+        capacity = _finite_float(
+            row.get("device_total_memory_mb"),
+            name=f"{name}.device_total_memory_mb",
+        )
+        if allocated < 0.0 or reserved < 0.0 or capacity <= 0.0:
+            raise ValueError(f"Phase 0 CUDA memory metrics are invalid: {name}")
+        ratio = reserved / capacity
+        if ratio > 0.9:
+            raise ValueError(f"Phase 0 reserved CUDA memory exceeds 90%: {name}")
+        memory_ratios[name] = ratio
+
+    return {
+        "passed": True,
+        "case_count": len(rows),
+        "case_names": sorted(memory_ratios),
+        "model_contract": {
+            "total_parameters": total_parameters,
+            "binary_convolutions": binary_convolutions,
+        },
+        "reserved_memory_ratio_by_case": dict(sorted(memory_ratios.items())),
+        "max_reserved_memory_ratio": max(memory_ratios.values()),
     }
 
 

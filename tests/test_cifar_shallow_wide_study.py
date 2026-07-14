@@ -1049,7 +1049,93 @@ def runner_row(case):
         "mean_ising_time_per_sweep_sec": 0.001 if case.mode == "ising" else 0.0,
         "mean_accepted_hamming": 0.003 if case.mode == "ising" else None,
         "mean_proposal_spin_flip_rate": 0.1 if case.mode == "ising" else None,
+        "complete_j_aug_evidence": True if case.mode == "ising" else None,
+        "post_clip_target_rms_count": 1 if case.mode == "ising" else 0,
+        "max_post_clip_target_rms": 0.25 if case.mode == "ising" else None,
+        "mean_accumulator_saturation_rate": 0.01 if case.mode == "ising" else None,
+        "mean_accumulator_reset_rate": 0.02 if case.mode == "ising" else None,
+        "quantized_element_ops": 100.0 if case.quant_method == "int_sym_augmented" else 0.0,
+        "peak_memory_allocated_mb": 256.0,
+        "peak_memory_reserved_mb": 512.0,
+        "device_total_memory_mb": 8192.0,
     }
+
+
+def test_phase0_gate_accepts_exact_model_and_three_case_contract():
+    rows = [
+        runner_row(case)
+        for case in build_phase0_cases(epochs=2, seed=2026)
+    ]
+
+    gate = study.evaluate_phase0_gate(
+        rows,
+        model_contract={"total_parameters": 284_464, "binary_convolutions": 8},
+    )
+
+    assert gate["passed"] is True
+    assert gate["case_count"] == 3
+    assert gate["max_reserved_memory_ratio"] == pytest.approx(0.0625)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    (
+        ("complete_j_aug_evidence", False, "complete J_aug"),
+        ("post_clip_target_rms_count", 0, "post-clip"),
+        ("mean_accumulator_saturation_rate", 1.01, "saturation"),
+        ("mean_accumulator_reset_rate", -0.01, "reset"),
+        ("quantized_element_ops", 0.0, "quantized"),
+        ("peak_memory_reserved_mb", 7_500.0, "90%"),
+        ("sweeps", 8, "configuration"),
+    ),
+)
+def test_phase0_gate_rejects_invalid_ising_contract(field, value, message):
+    rows = [
+        runner_row(case)
+        for case in build_phase0_cases(epochs=2, seed=2026)
+    ]
+    rows[-1][field] = value
+
+    with pytest.raises(ValueError, match=message):
+        study.evaluate_phase0_gate(
+            rows,
+            model_contract={"total_parameters": 284_464, "binary_convolutions": 8},
+        )
+
+
+@pytest.mark.parametrize(
+    ("contract", "message"),
+    (
+        ({"total_parameters": 284_463, "binary_convolutions": 8}, "parameter"),
+        ({"total_parameters": 284_464, "binary_convolutions": 7}, "binary"),
+    ),
+)
+def test_phase0_gate_rejects_wrong_model_contract(contract, message):
+    rows = [
+        runner_row(case)
+        for case in build_phase0_cases(epochs=2, seed=2026)
+    ]
+
+    with pytest.raises(ValueError, match=message):
+        study.evaluate_phase0_gate(rows, model_contract=contract)
+
+
+def test_phase0_runner_records_passed_gate(tmp_path):
+    experiments = importlib.import_module("tools.cifar_shallow_wide_experiments")
+
+    outcome = experiments.run_phase0(
+        output_dir=tmp_path,
+        epochs=2,
+        seed=2026,
+        max_train_batches=1,
+        max_test_batches=1,
+        case_runner=lambda case, **_kwargs: runner_row(case),
+        model_contract={"total_parameters": 284_464, "binary_convolutions": 8},
+    )
+
+    assert outcome["status"]["phase0_gate_passed"] is True
+    status = json.loads((tmp_path / "status.json").read_text())
+    assert status["phase0_gate"]["passed"] is True
 
 
 def test_summary_marks_frozen_from_accepted_hamming_and_proposal_flip(tmp_path):
@@ -1089,6 +1175,47 @@ def test_summary_rejects_missing_ising_diagnostic_path(tmp_path):
         study.summarize_history(
             study_case(), history, tmp_path / "history.json", fingerprint()
         )
+
+
+def test_summary_derives_complete_j_aug_and_post_clip_rms_evidence(tmp_path):
+    history = valid_history(current_delta=-0.01, next_delta=-0.01)
+    for row in history:
+        row["ising_compute_stats"] = {
+            "layer1.0": {
+                "num_records": 1,
+                "D": 2,
+                "K": 3,
+                "ising_j_aug_elements": 27.0,
+                "ising_j_aug_logical_bytes": 27.0,
+            }
+        }
+        row["ising_quantization_stats"] = {
+            "layer1.0": {
+                "num_records": 1,
+                "method": "int_sym_augmented",
+                "source": "augmented_fixed_spin",
+                "quantized_element_ops": 27.0,
+            }
+        }
+        row["ising_optimizer_state"] = {
+            "target_step_rms": {
+                "layer1.0": {"mean": 0.1, "min": 0.05, "max": 0.25}
+            }
+        }
+
+    summary = study.summarize_history(
+        study_case(), history, tmp_path / "history.json", fingerprint()
+    )
+
+    assert summary["complete_j_aug_evidence"] is True
+    assert summary["post_clip_target_rms_count"] == 2
+    assert summary["max_post_clip_target_rms"] == pytest.approx(0.25)
+
+    history[-1]["ising_compute_stats"]["layer1.0"]["ising_j_aug_elements"] = 26.0
+    invalid = study.summarize_history(
+        study_case(), history, tmp_path / "history.json", fingerprint()
+    )
+    assert invalid["complete_j_aug_evidence"] is False
 
 
 def test_run_case_skips_exact_complete_history_and_rejects_partial_mismatch(

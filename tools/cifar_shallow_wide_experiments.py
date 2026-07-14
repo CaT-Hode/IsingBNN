@@ -28,6 +28,7 @@ from tools.cifar_shallow_wide_study import (
     build_phase1_sweep8_cases,
     build_phase2_cases,
     build_phase3_cases,
+    evaluate_phase0_gate,
     rank_phase1_candidates,
     select_phase1,
     select_phase2,
@@ -434,6 +435,7 @@ def run_phase0(
     max_train_batches: int | None,
     max_test_batches: int | None,
     case_runner: Callable[..., dict] = run_case,
+    model_contract: Mapping[str, object] | None = None,
 ) -> dict:
     output_dir = validate_output_dir(output_dir)
     cases = build_phase0_cases(epochs=epochs, seed=seed)
@@ -461,11 +463,33 @@ def run_phase0(
         max_train_batches=max_train_batches,
         max_test_batches=max_test_batches,
     )
+    try:
+        phase0_gate = evaluate_phase0_gate(rows, model_contract=model_contract)
+    except ValueError as exc:
+        status = {
+            "phase": "phase0",
+            "stage": "failed",
+            "completed_cases": len(rows),
+            "failure_count": len(failures),
+            "phase0_gate_passed": False,
+            "phase0_gate_error": str(exc),
+        }
+        _write_phase_state(
+            output_dir,
+            cases=manifest,
+            rows=rows,
+            failures=failures,
+            status=status,
+            selection=selection,
+        )
+        raise PhaseExecutionError("Phase 0 contract gate failed") from exc
     status = {
         "phase": "phase0",
         "stage": "completed",
         "completed_cases": len(rows),
         "failure_count": len(failures),
+        "phase0_gate_passed": True,
+        "phase0_gate": phase0_gate,
     }
     _write_phase_state(
         output_dir,
