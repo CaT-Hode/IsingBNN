@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+import struct
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
@@ -20,7 +21,8 @@ PHASE_DIAGNOSTIC_INTERVALS = {
 
 
 def _number_token(value: float) -> str:
-    return format(float(value), ".12g").replace("-", "m").replace(".", "p")
+    normalized = 0.0 if float(value) == 0.0 else float(value)
+    return struct.pack(">d", normalized).hex()
 
 
 def _finite_float(value: object, *, name: str) -> float:
@@ -65,18 +67,27 @@ class StudyCase:
         )
         if accumulator_mu < 0.0:
             raise ValueError("accumulator_mu must be non-negative")
+        if accumulator_mu == 0.0:
+            accumulator_mu = 0.0
         update_prob = _finite_float(self.update_prob, name="update_prob")
         if not 0.0 < update_prob <= 1.0:
             raise ValueError("update_prob must be in (0, 1]")
+        object.__setattr__(self, "accumulator_mu", accumulator_mu)
+        object.__setattr__(self, "update_prob", update_prob)
         _positive_int(self.sweeps, name="sweeps")
         _positive_int(self.epochs, name="epochs")
         _positive_int(self.seed, name="seed")
 
         if self.mode == "classic" and (
-            self.quant_method != "none" or self.accumulator_bits != 0
+            self.quant_method != "none"
+            or self.accumulator_bits != 0
+            or accumulator_mu != 0.0
+            or update_prob != 1.0
+            or self.sweeps != 1
         ):
             raise ValueError(
-                "classic cases require quant_method='none' and accumulator_bits=0"
+                "classic cases require quant_method='none', accumulator_bits=0, "
+                "accumulator_mu=0.0, update_prob=1.0, and sweeps=1"
             )
         minimum = math.ceil(1.0 / update_prob)
         if self.mode == "ising" and self.sweeps < minimum:
@@ -129,13 +140,13 @@ def build_config(
         stem_dropout=0.08,
         head_dropout=0.2,
         label_smoothing=0.0,
-        ising_sweeps=case.sweeps if is_ising else 1,
+        ising_sweeps=case.sweeps,
         ising_beta_init=1.0,
         ising_beta_final=10.0,
         ising_beta_sweep_schedule="cosine",
         ising_beta_init_schedule="constant",
         ising_beta_init_end=None,
-        ising_update_prob=case.update_prob if is_ising else 1.0,
+        ising_update_prob=case.update_prob,
         ising_update_mode="probabilistic",
         ising_eta=0.1,
         ising_eta_schedule="lr_ratio",
@@ -148,10 +159,10 @@ def build_config(
         ising_diagnostics=is_ising,
         ising_diagnostics_interval=1,
         ising_int_mac_diagnostics=False,
-        ising_coupling_quant_method=case.quant_method if is_ising else "none",
+        ising_coupling_quant_method=case.quant_method,
         ising_coupling_quant_bits=8,
-        ising_accumulator_bits=case.accumulator_bits if is_ising else 0,
-        ising_accumulator_mu=case.accumulator_mu if is_ising else 0.0,
+        ising_accumulator_bits=case.accumulator_bits,
+        ising_accumulator_mu=case.accumulator_mu,
         ising_accumulator_deadzone=0.25,
         ising_loss_diagnostics=is_ising,
         ising_loss_diagnostics_interval=diagnostics_interval,

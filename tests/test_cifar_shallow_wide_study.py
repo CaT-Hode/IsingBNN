@@ -1,3 +1,4 @@
+import math
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
@@ -60,8 +61,34 @@ def test_study_case_is_frozen_slotted_and_has_a_canonical_name():
         case.sweeps = 8
     assert case.name == (
         "cifar_shallow_wide_phase1_ising_acc4_qint_sym_augmented_"
-        "p0p5_s4_mu0p25_e5_seed2026"
+        "p3fe0000000000000_s4_mu3fd0000000000000_e5_seed2026"
     )
+
+
+def test_case_names_and_paths_losslessly_distinguish_close_float_values(tmp_path):
+    base = StudyCase(
+        phase="phase1",
+        mode="ising",
+        quant_method="int_sym_augmented",
+        accumulator_bits=4,
+        accumulator_mu=0.25,
+        update_prob=0.50000000000001,
+        sweeps=4,
+        epochs=5,
+        seed=2026,
+    )
+    close_prob = replace(base, update_prob=0.50000000000002)
+    close_mu = replace(base, accumulator_mu=0.25000000000001)
+    identical = replace(base)
+
+    assert base.name != close_prob.name
+    assert base.name != close_mu.name
+    assert base.name == identical.name
+    paths = {
+        build_config(case, tmp_path, 10, None, None).history_path
+        for case in (base, close_prob, close_mu)
+    }
+    assert len(paths) == 3
 
 
 def test_case_name_changes_for_every_trajectory_varying_case_field():
@@ -78,7 +105,15 @@ def test_case_name_changes_for_every_trajectory_varying_case_field():
     )
     variants = (
         replace(base, phase="phase2"),
-        replace(base, mode="classic", quant_method="none", accumulator_bits=0),
+        replace(
+            base,
+            mode="classic",
+            quant_method="none",
+            accumulator_bits=0,
+            accumulator_mu=0.0,
+            update_prob=1.0,
+            sweeps=1,
+        ),
         replace(base, quant_method="none"),
         replace(base, accumulator_bits=0),
         replace(base, accumulator_mu=0.5),
@@ -293,6 +328,40 @@ def test_classic_config_uses_matched_training_controls_and_disables_ising(
     assert config.ising_diagnostics is False
     assert config.ising_int_mac_diagnostics is False
     assert config.ising_loss_diagnostics is False
+
+
+@pytest.mark.parametrize(
+    "changes",
+    (
+        {"quant_method": "int_sym_augmented"},
+        {"accumulator_bits": 4},
+        {"accumulator_mu": 0.25},
+        {"update_prob": 0.5},
+        {"sweeps": 4},
+    ),
+    ids=(
+        "quant_method",
+        "accumulator_bits",
+        "accumulator_mu",
+        "update_prob",
+        "sweeps",
+    ),
+)
+def test_classic_case_rejects_noncanonical_public_controls(changes):
+    classic = build_phase0_cases(epochs=2, seed=2026)[0]
+
+    with pytest.raises(ValueError, match="classic cases require"):
+        replace(classic, **changes)
+
+
+def test_case_normalizes_semantically_equivalent_negative_zero():
+    classic = replace(
+        build_phase0_cases(epochs=2, seed=2026)[0],
+        accumulator_mu=-0.0,
+    )
+
+    assert math.copysign(1.0, classic.accumulator_mu) == 1.0
+    assert classic.name == build_phase0_cases(epochs=2, seed=2026)[0].name
 
 
 def test_coverage_rejects_sweeps_below_ceil_inverse_update_probability():
