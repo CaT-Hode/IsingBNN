@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import torch
 import torch.nn.functional as F
 import pytest
@@ -493,6 +495,84 @@ def test_disabled_accumulator_preserves_hamming_field_bit_for_bit():
     assert torch.equal(actual_gamma, expected_gamma)
     assert metrics["nonzero_vote_rate"] == 0.0
     assert opt._accumulators == {}
+
+
+def test_unsampled_disabled_memory_fields_do_not_scalarize_diagnostic_metrics():
+    opt = DynamicTargetQUBOOptimizer(
+        torch.nn.Sequential(),
+        _CaptureSolver(),
+        gamma=0.5,
+        accumulator_bits=0,
+        diagnostics=False,
+    )
+    J = torch.tensor([[2.0, 0.5], [0.5, 1.0]])
+    old = torch.tensor([[1.0, -1.0]])
+    residual = torch.tensor([[3.0, 4.0]])
+    H = residual - 2.0 * (J @ old.t()).t()
+    expected_h, expected_gamma = opt._apply_hamming_field(J, H, old)
+
+    with patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected host sync")):
+        actual_h, actual_gamma, metrics = opt._apply_memory_fields(
+            "layer",
+            J,
+            H,
+            old,
+            collect_diagnostics=False,
+        )
+
+    assert torch.equal(actual_h, expected_h)
+    assert torch.equal(actual_gamma, expected_gamma)
+    assert metrics == {}
+    assert opt._accumulators == {}
+
+
+def test_unsampled_accumulator_reset_does_not_scalarize_reset_rate():
+    opt = DynamicTargetQUBOOptimizer(
+        torch.nn.Sequential(),
+        _CaptureSolver(),
+        accumulator_bits=4,
+        diagnostics=False,
+    )
+    opt._accumulators["layer"] = torch.tensor([[3, -2, 1]], dtype=torch.int8)
+
+    with patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected host sync")):
+        rate = opt._reset_changed_accumulator(
+            "layer",
+            torch.tensor([[1.0, -1.0, 1.0]]),
+            torch.tensor([[-1.0, -1.0, 1.0]]),
+            collect_diagnostics=False,
+        )
+
+    assert opt._accumulators["layer"].tolist() == [[0, -2, 1]]
+    assert rate == 0.0
+
+
+def test_zero_residual_has_zero_vote_and_field_and_preserves_accumulator():
+    opt = DynamicTargetQUBOOptimizer(
+        torch.nn.Sequential(),
+        _CaptureSolver(),
+        gamma=0.5,
+        accumulator_bits=4,
+        accumulator_mu=0.25,
+        accumulator_deadzone=0.0,
+    )
+    J = torch.tensor([[2.0, 0.5], [0.5, 1.0]])
+    old = torch.tensor([[1.0, -1.0]])
+    H = -2.0 * (J @ old.t()).t()
+    initial_state = torch.tensor([[3, -2]], dtype=torch.int8)
+    opt._accumulators["layer"] = initial_state.clone()
+
+    state, vote, residual_rms = opt._accumulate_votes("layer", torch.zeros_like(H))
+    actual_h, effective_gamma, metrics = opt._apply_memory_fields("layer", J, H, old)
+
+    assert torch.equal(vote, torch.zeros_like(vote))
+    assert torch.equal(state, initial_state)
+    assert torch.equal(opt._accumulators["layer"], initial_state)
+    assert torch.equal(residual_rms, torch.zeros_like(residual_rms))
+    assert torch.equal(effective_gamma, torch.zeros_like(effective_gamma))
+    assert torch.equal(actual_h, H)
+    assert torch.isfinite(actual_h).all()
+    assert metrics["nonzero_vote_rate"] == 0.0
 
 
 @pytest.mark.parametrize("coupling_method", ["int_sym_augmented", "none"])

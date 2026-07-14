@@ -822,24 +822,41 @@ class DynamicTargetQUBOOptimizer:
         J,
         H,
         W_old_bin,
+        *,
+        collect_diagnostics=True,
     ) -> tuple[torch.Tensor, torch.Tensor, dict]:
         residual = self._gradient_residual(J, H, W_old_bin)
-        if self.accumulator_bits == 4:
-            state, vote, residual_rms = self._accumulate_votes(layer_name, residual)
-        else:
+        if self.accumulator_bits == 0:
             residual_rms = torch.sqrt(
                 residual.detach().float().square().mean(dim=1, keepdim=True)
             )
-            state = torch.zeros_like(residual, dtype=torch.int8)
-            vote = state
-
-        effective_gamma = self.gamma * residual_rms
-        H_total = H - effective_gamma.to(H.dtype) * W_old_bin
-        if self.accumulator_bits == 4:
-            accumulator_field = (
-                -self.accumulator_mu * residual_rms * state.to(residual_rms.dtype) / 7.0
+            effective_gamma = self.gamma * residual_rms
+            H_total = H - effective_gamma.to(H.dtype) * W_old_bin
+            metrics = (
+                {
+                    "mean_abs": 0.0,
+                    "saturation_rate": 0.0,
+                    "nonzero_vote_rate": 0.0,
+                    "vote_sign_agreement": 0.0,
+                }
+                if collect_diagnostics
+                else {}
             )
-            H_total = H_total + accumulator_field.to(H.dtype)
+            return H_total, effective_gamma, metrics
+
+        state, vote, residual_rms = self._accumulate_votes(layer_name, residual)
+        effective_gamma = self.gamma * residual_rms
+        accumulator_field = (
+            -self.accumulator_mu * residual_rms * state.to(residual_rms.dtype) / 7.0
+        )
+        H_total = (
+            H
+            - effective_gamma.to(H.dtype) * W_old_bin
+            + accumulator_field.to(H.dtype)
+        )
+
+        if not collect_diagnostics:
+            return H_total, effective_gamma, {}
 
         nonzero_vote = vote != 0
         nonzero_vote_count = int(nonzero_vote.sum().item())
@@ -860,7 +877,14 @@ class DynamicTargetQUBOOptimizer:
         }
         return H_total, effective_gamma, metrics
 
-    def _reset_changed_accumulator(self, layer_name, old_weight, new_weight) -> float:
+    def _reset_changed_accumulator(
+        self,
+        layer_name,
+        old_weight,
+        new_weight,
+        *,
+        collect_diagnostics=True,
+    ) -> float:
         state = self._accumulators.get(layer_name)
         if self.accumulator_bits == 0 or state is None:
             return 0.0
@@ -873,7 +897,7 @@ class DynamicTargetQUBOOptimizer:
             )
             return 1.0
         self._accumulators[layer_name] = torch.where(changed, torch.zeros_like(state), state)
-        return changed.float().mean().item()
+        return changed.float().mean().item() if collect_diagnostics else 0.0
 
     def _solve_ising_tensor(
         self,
@@ -900,7 +924,12 @@ class DynamicTargetQUBOOptimizer:
         diagnostic_payload = getattr(self.ising_solver, "last_diagnostics", None)
         reset_rate = 0.0
         if memory_metrics is not None:
-            reset_rate = self._reset_changed_accumulator(layer_name, init_states, result)
+            reset_rate = self._reset_changed_accumulator(
+                layer_name,
+                init_states,
+                result,
+                collect_diagnostics=diagnostics,
+            )
         if diagnostics:
             accepted_hamming_distance = (
                 result.to(device=init_states.device) != init_states
@@ -985,7 +1014,13 @@ class DynamicTargetQUBOOptimizer:
         int_mac_diagnostics=False,
     ):
         W_old_bin = self._sign_no_zero(W_old_flat)
-        H, effective_gamma, memory_metrics = self._apply_memory_fields(layer_name, J, H, W_old_bin)
+        H, effective_gamma, memory_metrics = self._apply_memory_fields(
+            layer_name,
+            J,
+            H,
+            W_old_bin,
+            collect_diagnostics=diagnostics,
+        )
         if layer_name is not None:
             self.layer_effective_gammas[layer_name] = self._rms_summary(effective_gamma)
         J_aug_complete = augment_couplings(J, H)
