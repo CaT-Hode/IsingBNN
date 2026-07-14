@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import json
 import math
 import random
-import shutil
 import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from copy import deepcopy
+from typing import Callable, Mapping
 
 import numpy as np
 import torch
@@ -18,6 +17,15 @@ from tqdm import tqdm
 from data_pipeline import build_dataloaders, build_test_loader
 from main import build_criterion, build_model, build_optimizers, learning_rate_details, resolve_model_variant
 from models.bnn import BinaryConv2d, BinaryLinear, configure_binary_layers_for_ising
+from training_state import (
+    atomic_torch_save,
+    atomic_write_json,
+    capture_dataloader_state,
+    capture_rng_state,
+    restore_dataloader_state,
+    restore_rng_state,
+    trajectory_fingerprint,
+)
 
 
 def _progress_kwargs(*, leave: bool = False) -> dict:
@@ -250,6 +258,11 @@ class TrainConfig:
     ising_int_mac_beta_multiplier: float = 1.0
     ising_coupling_quant_method: str = "none"
     ising_coupling_quant_bits: int = 8
+    ising_accumulator_bits: int = 0
+    ising_accumulator_mu: float = 0.25
+    ising_accumulator_deadzone: float = 0.25
+    ising_loss_diagnostics: bool = False
+    ising_loss_diagnostics_interval: int = 1
     compute_profile: bool = False
     compute_profile_interval: int = 1
     compute_profile_scale_mode: str = "actual"
@@ -527,7 +540,7 @@ def _update_ising_eta(ising_optimizer, schedule: str, initial_eta: float, initia
             raise ValueError(f"Unsupported ising_eta_schedule: {schedule}")
 
 
-def _resolve_ising_beta_init(config: TrainConfig, relative_epoch: int) -> float | None:
+def _resolve_ising_beta_init(config: TrainConfig, absolute_epoch: int) -> float | None:
     if config.mode != "ising":
         return None
     match config.ising_beta_init_schedule:
@@ -535,20 +548,21 @@ def _resolve_ising_beta_init(config: TrainConfig, relative_epoch: int) -> float 
             return config.ising_beta_init
         case "linear_epoch":
             beta_end = config.ising_beta_init if config.ising_beta_init_end is None else config.ising_beta_init_end
-            progress = relative_epoch / max(config.epochs - 1, 1)
+            progress = absolute_epoch / max(config.epochs - 1, 1)
             return config.ising_beta_init + (beta_end - config.ising_beta_init) * progress
         case "cosine_epoch":
             beta_end = config.ising_beta_init if config.ising_beta_init_end is None else config.ising_beta_init_end
-            progress = relative_epoch / max(config.epochs - 1, 1)
+            progress = absolute_epoch / max(config.epochs - 1, 1)
             return config.ising_beta_init + (beta_end - config.ising_beta_init) * math.sin(0.5 * math.pi * progress)
         case _:
             raise ValueError(f"Unsupported ising_beta_init_schedule: {config.ising_beta_init_schedule}")
 
 
-def _update_ising_beta_schedule(ising_optimizer, config: TrainConfig, relative_epoch: int) -> float | None:
+def _update_ising_beta_schedule(ising_optimizer, config: TrainConfig, absolute_epoch: int) -> float | None:
     if ising_optimizer is None:
         return None
-    beta_init = _resolve_ising_beta_init(config, relative_epoch)
+    ising_optimizer.schedule_epoch = absolute_epoch
+    beta_init = _resolve_ising_beta_init(config, absolute_epoch)
     if beta_init is None:
         return None
     solver = ising_optimizer.ising_solver
@@ -674,72 +688,140 @@ def _epoch_history(
     }
 
 
-def _write_json(path: str | Path, payload, *, indent: int = 2) -> None:
-    output_path = Path(path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(payload, indent=indent), encoding="utf-8")
-
-
 def _save_history(history: list[dict], history_path: str) -> None:
-    _write_json(history_path, history, indent=4)
+    atomic_write_json(history_path, history)
 
 
 def _save_status(payload: dict, status_path: str | None) -> None:
     if not status_path:
         return
-    _write_json(status_path, payload, indent=2)
+    atomic_write_json(status_path, payload)
 
 
 def _save_checkpoint(
-    model_state_dict,
-    config: TrainConfig,
-    history: list[dict],
+    payload: dict,
     checkpoint_path: str,
-    best_test_acc: float | None = None,
-    best_model_state_dict=None,
 ) -> None:
-    output_path = Path(checkpoint_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "model_state_dict": model_state_dict,
-        "dataset": config.dataset,
-        "mode": config.mode,
+    atomic_torch_save(checkpoint_path, payload)
+
+
+_REQUIRED_CHECKPOINT_KEYS = {
+    "schema_version",
+    "trajectory_fingerprint",
+    "next_epoch",
+    "model_state_dict",
+    "best_model_state_dict",
+    "best_test_acc",
+    "adam_state_dict",
+    "scheduler_state_dict",
+    "ising_state_dict",
+    "ema_state_dict",
+    "ema_update_step",
+    "loss_diagnostic_step_index",
+    "rng_state",
+    "dataloader_state",
+    "history",
+    "config",
+}
+
+
+def _validate_checkpoint_header(checkpoint, fingerprint: dict, target_epochs: int) -> int:
+    if not isinstance(checkpoint, Mapping):
+        raise ValueError("Resume checkpoint must contain a mapping")
+    if type(checkpoint.get("schema_version")) is not int or checkpoint.get("schema_version") != 2:
+        raise ValueError("Resume checkpoint schema_version must be 2")
+    missing = _REQUIRED_CHECKPOINT_KEYS - set(checkpoint)
+    if missing:
+        raise ValueError(f"Resume checkpoint is missing checkpoint state: {sorted(missing)}")
+    if checkpoint["trajectory_fingerprint"] != fingerprint:
+        raise ValueError("Resume checkpoint trajectory fingerprint does not match the requested training trajectory")
+    next_epoch = checkpoint["next_epoch"]
+    if type(next_epoch) is not int or not 0 <= next_epoch <= target_epochs:
+        raise ValueError("Resume checkpoint next_epoch is outside the requested total target")
+    history = checkpoint["history"]
+    if not isinstance(history, list) or len(history) != next_epoch:
+        raise ValueError("Resume checkpoint history length must equal next_epoch")
+    for key in ("ema_update_step", "loss_diagnostic_step_index"):
+        value = checkpoint[key]
+        if type(value) is not int or value < 0:
+            raise ValueError(f"Resume checkpoint {key} must be a non-negative integer")
+    return next_epoch
+
+
+def _validate_model_state_shapes(model, state, *, name: str) -> None:
+    expected = model.state_dict()
+    if not isinstance(state, Mapping) or set(state) != set(expected):
+        raise RuntimeError(f"{name} state_dict keys do not match the requested model architecture")
+    mismatched = [
+        key
+        for key, expected_tensor in expected.items()
+        if not isinstance(state[key], torch.Tensor) or state[key].shape != expected_tensor.shape
+    ]
+    if mismatched:
+        raise RuntimeError(f"{name} state_dict tensor shapes do not match: {mismatched}")
+
+
+def _checkpoint_payload(
+    *,
+    config: TrainConfig,
+    fingerprint: dict,
+    next_epoch: int,
+    model,
+    best_model_state_dict,
+    best_test_acc: float,
+    adam_optimizer,
+    scheduler,
+    ising_optimizer,
+    ema_model,
+    ema_update_step: int,
+    loss_diagnostic_step_index: int,
+    train_loader,
+    history: list[dict],
+) -> dict:
+    return {
+        "schema_version": 2,
+        "trajectory_fingerprint": fingerprint,
+        "next_epoch": next_epoch,
+        "model_state_dict": model.state_dict(),
+        "best_model_state_dict": best_model_state_dict,
+        "best_test_acc": best_test_acc,
+        "adam_state_dict": adam_optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict(),
+        "ising_state_dict": None if ising_optimizer is None else ising_optimizer.state_dict(),
+        "ema_state_dict": None if ema_model is None else ema_model.state_dict(),
+        "ema_update_step": ema_update_step,
+        "loss_diagnostic_step_index": loss_diagnostic_step_index,
+        "rng_state": capture_rng_state(),
+        "dataloader_state": capture_dataloader_state(train_loader),
         "history": history,
         "config": asdict(config),
-        "best_test_acc": best_test_acc,
-        "best_model_state_dict": best_model_state_dict,
+        "dataset": config.dataset,
+        "mode": config.mode,
     }
-    torch.save(payload, output_path)
 
 
-def _copy_checkpoint(source: str | Path, target: str | Path) -> str:
-    target_path = Path(target)
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, target_path)
-    return str(target_path)
-
-
-def _refresh_latest_checkpoint(checkpoint_path: str, config: TrainConfig) -> str:
-    source = Path(checkpoint_path)
-    latest_path, _ = alias_checkpoint_paths(config, checkpoint_path)
-    return _copy_checkpoint(source, latest_path)
-
-
-def run_training(config: TrainConfig) -> dict:
+def run_training(
+    config: TrainConfig,
+    *,
+    epoch_checkpoint_callback: Callable[[int, Path], None] | None = None,
+) -> dict:
     config.dataset = config.dataset.lower()
     config.model_variant = resolve_model_variant(config.dataset, config.model_variant)
+    fingerprint = trajectory_fingerprint(config)
     _set_random_seed(config.seed)
     device = get_device()
     lr_info = learning_rate_details(config.dataset, config.mode, config.lr, batch_size=config.batch_size)
     learning_rate = lr_info["final_lr"]
     history_path = config.history_path or default_history_path(config)
     checkpoint_path = config.checkpoint_path or default_checkpoint_path(config)
+    latest_checkpoint_path, best_checkpoint_path = alias_checkpoint_paths(config, checkpoint_path)
     train_loader, test_loader = build_dataloaders(
         dataset_name=config.dataset,
         batch_size=config.batch_size,
         data_dir=config.data_dir,
         num_workers=config.num_workers,
         drop_last_train=config.drop_last_train,
+        seed=config.seed,
     )
     model = build_model(
         config.dataset,
@@ -774,6 +856,9 @@ def run_training(config: TrainConfig) -> dict:
         ising_int_mac_beta_multiplier=config.ising_int_mac_beta_multiplier,
         ising_coupling_quant_method=config.ising_coupling_quant_method,
         ising_coupling_quant_bits=config.ising_coupling_quant_bits,
+        ising_accumulator_bits=config.ising_accumulator_bits,
+        ising_accumulator_mu=config.ising_accumulator_mu,
+        ising_accumulator_deadzone=config.ising_accumulator_deadzone,
         compute_profile_scale_mode=config.compute_profile_scale_mode,
         weight_decay=config.weight_decay,
     )
@@ -790,30 +875,41 @@ def run_training(config: TrainConfig) -> dict:
     initial_ising_eta = config.ising_eta
     ema_model = _build_ema_model(model, config.ema_decay)
     ema_update_step = 0
+    loss_diagnostic_step_index = 0
     history: list[dict] = []
     best_test_acc = float("-inf")
     best_model_state_dict = deepcopy(model.state_dict())
     start_epoch = 0
 
     if config.resume_from:
-        resume_checkpoint = torch.load(config.resume_from, map_location=device)
-        model.load_state_dict(resume_checkpoint["model_state_dict"])
-        if config.mode == "ising":
-            configure_binary_layers_for_ising(
-                model,
-                enabled=True,
-                scale_grad=config.compute_profile_scale_mode != "frozen_scale_control",
-            )
-        history = list(resume_checkpoint.get("history", []))
-        best_test_acc = resume_checkpoint.get("best_test_acc", float("-inf"))
-        if best_test_acc == float("-inf") and history:
-            best_test_acc = max(entry["test_acc"] for entry in history)
-        start_epoch = len(history)
-        best_model_state_dict = deepcopy(
-            resume_checkpoint.get("best_model_state_dict") or model.state_dict()
+        resume_checkpoint = torch.load(config.resume_from, map_location="cpu", weights_only=False)
+        start_epoch = _validate_checkpoint_header(resume_checkpoint, fingerprint, config.epochs)
+        _validate_model_state_shapes(model, resume_checkpoint["model_state_dict"], name="model")
+        _validate_model_state_shapes(
+            model,
+            resume_checkpoint["best_model_state_dict"],
+            name="best model",
         )
+        model.load_state_dict(resume_checkpoint["model_state_dict"])
+        adam_optimizer.load_state_dict(resume_checkpoint["adam_state_dict"])
+        scheduler.load_state_dict(resume_checkpoint["scheduler_state_dict"])
+        saved_ising_state = resume_checkpoint["ising_state_dict"]
+        if (ising_optimizer is None) != (saved_ising_state is None):
+            raise ValueError("Resume checkpoint Ising optimizer presence does not match mode")
+        if ising_optimizer is not None:
+            ising_optimizer.load_state_dict(saved_ising_state)
+        saved_ema_state = resume_checkpoint["ema_state_dict"]
+        if (ema_model is None) != (saved_ema_state is None):
+            raise ValueError("Resume checkpoint EMA presence does not match configuration")
         if ema_model is not None:
-            ema_model.load_state_dict(deepcopy(model.state_dict()))
+            ema_model.load_state_dict(saved_ema_state)
+        history = deepcopy(resume_checkpoint["history"])
+        best_test_acc = resume_checkpoint["best_test_acc"]
+        best_model_state_dict = deepcopy(resume_checkpoint["best_model_state_dict"])
+        ema_update_step = resume_checkpoint["ema_update_step"]
+        loss_diagnostic_step_index = resume_checkpoint["loss_diagnostic_step_index"]
+        restore_dataloader_state(train_loader, resume_checkpoint["dataloader_state"])
+        restore_rng_state(resume_checkpoint["rng_state"])
         _log(f"Resuming from checkpoint: {config.resume_from}")
         _log(f"Resumed epochs: {start_epoch}")
 
@@ -911,10 +1007,9 @@ def run_training(config: TrainConfig) -> dict:
         config.status_path,
     )
 
-    for epoch in range(start_epoch, start_epoch + config.epochs):
+    for epoch in range(start_epoch, config.epochs):
         epoch_start = time.perf_counter()
-        relative_epoch = epoch - start_epoch
-        current_ising_beta_init = _update_ising_beta_schedule(ising_optimizer, config, relative_epoch)
+        current_ising_beta_init = _update_ising_beta_schedule(ising_optimizer, config, epoch)
         if ising_optimizer is not None and hasattr(ising_optimizer, "reset_diagnostics"):
             ising_optimizer.reset_diagnostics()
         if device.type == "cuda":
@@ -934,7 +1029,7 @@ def run_training(config: TrainConfig) -> dict:
         current_ising_eta = ising_optimizer.eta if ising_optimizer is not None else None
         progress = tqdm(
             train_loader,
-            desc=f"Epoch {epoch + 1}/{start_epoch + config.epochs} [Train]",
+            desc=f"Epoch {epoch + 1}/{config.epochs} [Train]",
             **_progress_kwargs(leave=False),
         )
 
@@ -1041,7 +1136,7 @@ def run_training(config: TrainConfig) -> dict:
         )
         compute_profile_summary = compute_profiler.summary() if compute_profiler is not None else None
         _log(
-            f"Epoch {epoch + 1}/{start_epoch + config.epochs} - "
+            f"Epoch {epoch + 1}/{config.epochs} - "
             f"Train Loss: {avg_loss:.4f} - Raw Test Accuracy: {raw_test_acc:.2f}%"
             + (f" - EMA Test Accuracy: {ema_test_acc:.2f}%" if ema_test_acc is not None else "")
         )
@@ -1081,11 +1176,13 @@ def run_training(config: TrainConfig) -> dict:
             device=device,
         ))
 
-        if raw_test_acc > best_test_acc:
+        is_new_best = raw_test_acc > best_test_acc
+        if is_new_best:
             best_test_acc = raw_test_acc
             best_model_state_dict = deepcopy(model.state_dict())
             history[-1]["best_test_acc_so_far"] = best_test_acc
 
+        _save_history(history, history_path)
         _save_status(
             {
                 "stage": "running",
@@ -1110,28 +1207,31 @@ def run_training(config: TrainConfig) -> dict:
             config.status_path,
         )
 
-    _save_history(history, history_path)
-    _log(f"History saved to {history_path}")
+        checkpoint_payload = _checkpoint_payload(
+            config=config,
+            fingerprint=fingerprint,
+            next_epoch=epoch + 1,
+            model=model,
+            best_model_state_dict=best_model_state_dict,
+            best_test_acc=best_test_acc,
+            adam_optimizer=adam_optimizer,
+            scheduler=scheduler,
+            ising_optimizer=ising_optimizer,
+            ema_model=ema_model,
+            ema_update_step=ema_update_step,
+            loss_diagnostic_step_index=loss_diagnostic_step_index,
+            train_loader=train_loader,
+            history=history,
+        )
+        _save_checkpoint(checkpoint_payload, checkpoint_path)
+        _save_checkpoint(checkpoint_payload, latest_checkpoint_path)
+        if is_new_best:
+            _save_checkpoint(checkpoint_payload, best_checkpoint_path)
+        _log(f"Checkpoint saved to {checkpoint_path}")
+        if epoch_checkpoint_callback is not None:
+            epoch_checkpoint_callback(epoch + 1, Path(checkpoint_path))
 
-    _save_checkpoint(
-        model.state_dict(),
-        config,
-        history,
-        checkpoint_path,
-        best_test_acc=best_test_acc,
-        best_model_state_dict=best_model_state_dict,
-    )
-    _log(f"Checkpoint saved to {checkpoint_path}")
-    latest_checkpoint_path = _refresh_latest_checkpoint(checkpoint_path, config)
-    _, best_checkpoint_path = alias_checkpoint_paths(config, checkpoint_path)
-    _save_checkpoint(
-        best_model_state_dict,
-        config,
-        history,
-        best_checkpoint_path,
-        best_test_acc=best_test_acc,
-        best_model_state_dict=best_model_state_dict,
-    )
+    _log(f"History saved to {history_path}")
     _log(f"Latest checkpoint updated at {latest_checkpoint_path}")
     _log(f"Best checkpoint updated at {best_checkpoint_path}")
     _save_status(
@@ -1147,7 +1247,7 @@ def run_training(config: TrainConfig) -> dict:
             "ising_step_interval": config.ising_step_interval if config.mode == "ising" else None,
             "seed": config.seed,
             "epochs": config.epochs,
-            "current_epoch": start_epoch + config.epochs,
+            "current_epoch": config.epochs,
             "final_test_acc": history[-1]["test_acc"] if history else None,
             "best_test_acc_so_far": best_test_acc if history else None,
             "history_path": history_path,

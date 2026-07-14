@@ -77,12 +77,16 @@ def build_dataloaders(
     data_dir: str | Path = "./data",
     num_workers: int = 2,
     drop_last_train: bool = True,
+    seed: int | None = None,
 ):
     train_dataset, test_dataset = build_datasets(dataset_name, data_dir=data_dir)
+    generator = torch.Generator()
+    generator.manual_seed(int(seed) if seed is not None else torch.initial_seed())
     train_loader = DataLoader(
         train_dataset,
         batch_size=batch_size,
         shuffle=True,
+        generator=generator,
         num_workers=num_workers,
         drop_last=drop_last_train,
     )

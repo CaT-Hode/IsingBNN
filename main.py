@@ -151,6 +151,9 @@ def build_optimizers(
     ising_int_mac_beta_multiplier: float = 1.0,
     ising_coupling_quant_method: str = "none",
     ising_coupling_quant_bits: int = 8,
+    ising_accumulator_bits: int = 0,
+    ising_accumulator_mu: float = 0.25,
+    ising_accumulator_deadzone: float = 0.25,
     compute_profile_scale_mode: str = "actual",
     weight_decay: float = 1e-4,
 ):
@@ -186,6 +189,9 @@ def build_optimizers(
             int_mac_beta_multiplier=ising_int_mac_beta_multiplier,
             coupling_quant_method=ising_coupling_quant_method,
             coupling_quant_bits=ising_coupling_quant_bits,
+            accumulator_bits=ising_accumulator_bits,
+            accumulator_mu=ising_accumulator_mu,
+            accumulator_deadzone=ising_accumulator_deadzone,
         )
         return _adamw_excluding(model, iter_binary_weight_parameters(model), lr, weight_decay), ising_optimizer
 

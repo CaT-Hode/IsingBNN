@@ -1,9 +1,29 @@
+import json
+import random
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
 
+import data_pipeline
+import training
 from models.bnn import BinaryConv2d, BinaryLinear
 from solver.hybrid_optimizer import DynamicTargetQUBOOptimizer
+from training import TrainConfig
+from training_state import (
+    atomic_torch_save,
+    atomic_write_json,
+    capture_dataloader_state,
+    capture_rng_state,
+    restore_dataloader_state,
+    restore_rng_state,
+    trajectory_fingerprint,
+)
 
 
 class _StateSolver:
@@ -263,3 +283,292 @@ def test_ising_optimizer_state_restores_unused_update_probability_for_even_odd_m
 
     assert restored.ising_solver.update_mode == "even_odd"
     assert restored.ising_solver.update_prob == pytest.approx(0.0)
+
+
+def test_rng_state_round_trip_covers_python_numpy_torch_and_cuda():
+    state = capture_rng_state()
+    expected = (random.random(), np.random.random(), torch.rand(3))
+    expected_cuda = torch.rand(3, device="cuda") if torch.cuda.is_available() else None
+
+    restore_rng_state(state)
+
+    actual = (random.random(), np.random.random(), torch.rand(3))
+    actual_cuda = torch.rand(3, device="cuda") if torch.cuda.is_available() else None
+    assert actual[0] == expected[0]
+    assert actual[1] == expected[1]
+    assert torch.equal(actual[2], expected[2])
+    if expected_cuda is not None:
+        assert torch.equal(actual_cuda, expected_cuda)
+
+
+def test_trajectory_fingerprint_changes_for_trajectory_controls():
+    base = TrainConfig(
+        dataset="cifar10",
+        model_variant="cifar_shallow_wide",
+        epochs=20,
+        seed=2026,
+    )
+    changed = replace(base, ising_accumulator_mu=0.5)
+
+    assert trajectory_fingerprint(base)["sha256"] != trajectory_fingerprint(changed)["sha256"]
+
+
+def test_trajectory_fingerprint_ignores_output_locations_but_tracks_target_epochs(tmp_path):
+    base = TrainConfig(epochs=2, seed=2026)
+    relocated = replace(
+        base,
+        experiment_name="relocated",
+        history_path=str(tmp_path / "history.json"),
+        checkpoint_path=str(tmp_path / "checkpoint.pt"),
+        status_path=str(tmp_path / "status.json"),
+        resume_from=str(tmp_path / "resume.pt"),
+    )
+
+    assert trajectory_fingerprint(relocated) == trajectory_fingerprint(base)
+    assert trajectory_fingerprint(replace(base, epochs=3))["sha256"] != trajectory_fingerprint(base)["sha256"]
+
+
+def test_atomic_torch_save_replaces_sibling_file(tmp_path):
+    path = tmp_path / "checkpoint.pt"
+
+    atomic_torch_save(path, {"value": torch.tensor([3])})
+
+    assert torch.load(path, weights_only=False)["value"].item() == 3
+    assert list(tmp_path.glob(".checkpoint.pt.*.tmp")) == []
+
+
+def test_atomic_write_json_replaces_sibling_file(tmp_path):
+    path = tmp_path / "history.json"
+
+    atomic_write_json(path, {"epochs": [1, 2]})
+
+    assert path.read_text(encoding="utf-8").endswith("\n")
+    assert list(tmp_path.glob(".history.json.*.tmp")) == []
+
+
+def test_dataloader_state_round_trip_restores_owned_generator_and_sampler_type():
+    dataset = TensorDataset(torch.arange(8))
+    source_generator = torch.Generator().manual_seed(2026)
+    source = DataLoader(dataset, batch_size=2, shuffle=True, generator=source_generator)
+    state = capture_dataloader_state(source)
+    expected = list(iter(source.sampler))
+    restore_dataloader_state(source, state)
+    actual = list(iter(source.sampler))
+
+    assert actual == expected
+    assert state["sampler"]["type"].endswith("RandomSampler")
+
+
+def test_training_dataloader_owns_a_seeded_generator(monkeypatch):
+    dataset = TensorDataset(torch.arange(8))
+    monkeypatch.setattr(data_pipeline, "build_datasets", lambda *_args, **_kwargs: (dataset, dataset))
+
+    first, _ = data_pipeline.build_dataloaders("mnist", batch_size=2, num_workers=0, seed=2026)
+    second, _ = data_pipeline.build_dataloaders("mnist", batch_size=2, num_workers=0, seed=2026)
+
+    assert first.generator is not None
+    assert first.sampler.generator is first.generator
+    assert list(iter(first.sampler)) == list(iter(second.sampler))
+
+
+class TinyResumeBNN(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layer1 = nn.Sequential(BinaryLinear(2, 2, bias=False))
+        self.fc = nn.Linear(2, 2, bias=False)
+
+    def forward(self, x):
+        return self.fc(self.layer1(x))
+
+
+def tiny_loaders(*, batch_size, seed, **_kwargs):
+    inputs = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [-1.0, 1.0]])
+    targets = torch.tensor([0, 1, 0, 1])
+    dataset = TensorDataset(inputs, targets)
+    generator = torch.Generator().manual_seed(seed)
+    train = DataLoader(dataset, batch_size=batch_size, shuffle=True, generator=generator)
+    test = DataLoader(dataset, batch_size=batch_size, shuffle=False)
+    return train, test
+
+
+def mathematical_history(history):
+    ignored = {
+        "epoch_duration_sec",
+        "forward_total_sec",
+        "backward_total_sec",
+        "adam_step_total_sec",
+        "ising_step_total_sec",
+        "ising_step_avg_sec",
+        "ising_step_time_ratio",
+        "peak_memory_allocated_mb",
+        "peak_memory_reserved_mb",
+    }
+    return [{key: value for key, value in row.items() if key not in ignored} for row in history]
+
+
+def assert_nested_equal(actual, expected):
+    if isinstance(expected, torch.Tensor):
+        assert torch.equal(actual, expected)
+    elif isinstance(expected, dict):
+        assert actual.keys() == expected.keys()
+        for key in expected:
+            assert_nested_equal(actual[key], expected[key])
+    elif isinstance(expected, (list, tuple)):
+        assert len(actual) == len(expected)
+        for actual_item, expected_item in zip(actual, expected, strict=True):
+            assert_nested_equal(actual_item, expected_item)
+    else:
+        assert actual == expected
+
+
+def test_interrupted_and_uninterrupted_ising_training_resume_exactly(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        training,
+        "build_model",
+        lambda _dataset, device, **_kwargs: TinyResumeBNN().to(device),
+    )
+    monkeypatch.setattr(training, "build_dataloaders", tiny_loaders)
+
+    common = dict(
+        mode="ising",
+        dataset="mnist",
+        model_variant="mnist_tiny_cnn",
+        epochs=2,
+        batch_size=2,
+        seed=2026,
+        ising_sweeps=2,
+        ising_update_prob=0.5,
+        ising_accumulator_bits=4,
+        ising_accumulator_mu=0.25,
+        ising_accumulator_deadzone=0.25,
+        compile_model=False,
+    )
+    full_config = TrainConfig(
+        **common,
+        history_path=str(tmp_path / "full_history.json"),
+        checkpoint_path=str(tmp_path / "full_checkpoint.pt"),
+        status_path=str(tmp_path / "full_status.json"),
+    )
+    interrupted_config = TrainConfig(
+        **common,
+        history_path=str(tmp_path / "resumed_history.json"),
+        checkpoint_path=str(tmp_path / "resumed_checkpoint.pt"),
+        status_path=str(tmp_path / "resumed_status.json"),
+    )
+
+    uninterrupted = training.run_training(full_config)
+
+    def interrupt_after_first_epoch(completed_epoch, checkpoint_path):
+        assert completed_epoch == 1
+        durable_checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        assert durable_checkpoint["next_epoch"] == 1
+        assert len(json.loads(Path(interrupted_config.history_path).read_text(encoding="utf-8"))) == 1
+        status = json.loads(Path(interrupted_config.status_path).read_text(encoding="utf-8"))
+        assert status["current_epoch"] == 1
+        raise RuntimeError("simulated interruption")
+
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        training.run_training(
+            interrupted_config,
+            epoch_checkpoint_callback=interrupt_after_first_epoch,
+        )
+
+    resume_config = replace(
+        interrupted_config,
+        resume_from=interrupted_config.checkpoint_path,
+    )
+    resumed = training.run_training(resume_config)
+    full_checkpoint = torch.load(full_config.checkpoint_path, map_location="cpu", weights_only=False)
+    resumed_checkpoint = torch.load(resume_config.checkpoint_path, map_location="cpu", weights_only=False)
+
+    assert mathematical_history(resumed["history"]) == mathematical_history(uninterrupted["history"])
+    assert_nested_equal(resumed_checkpoint["model_state_dict"], full_checkpoint["model_state_dict"])
+    assert_nested_equal(resumed_checkpoint["adam_state_dict"], full_checkpoint["adam_state_dict"])
+    assert_nested_equal(resumed_checkpoint["ising_state_dict"], full_checkpoint["ising_state_dict"])
+    assert resumed_checkpoint["scheduler_state_dict"] == full_checkpoint["scheduler_state_dict"]
+    assert resumed_checkpoint["next_epoch"] == full_checkpoint["next_epoch"] == 2
+    assert resumed_checkpoint["loss_diagnostic_step_index"] == 0
+
+
+def test_resume_rejects_invalid_schema_fingerprint_and_missing_state(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        training,
+        "build_model",
+        lambda _dataset, device, **_kwargs: TinyResumeBNN().to(device),
+    )
+    monkeypatch.setattr(training, "build_dataloaders", tiny_loaders)
+    config = TrainConfig(
+        mode="ising",
+        dataset="mnist",
+        model_variant="mnist_tiny_cnn",
+        epochs=1,
+        batch_size=2,
+        seed=2026,
+        ising_sweeps=2,
+        ising_update_prob=0.5,
+        ising_accumulator_bits=4,
+        checkpoint_path=str(tmp_path / "valid.pt"),
+        history_path=str(tmp_path / "history.json"),
+    )
+    training.run_training(config)
+    checkpoint = torch.load(config.checkpoint_path, map_location="cpu", weights_only=False)
+
+    invalid_schema = deepcopy(checkpoint)
+    invalid_schema["schema_version"] = 1
+    invalid_schema_path = tmp_path / "invalid_schema.pt"
+    atomic_torch_save(invalid_schema_path, invalid_schema)
+    with pytest.raises(ValueError, match="schema_version"):
+        training.run_training(replace(config, resume_from=str(invalid_schema_path)))
+
+    missing_adam = deepcopy(checkpoint)
+    del missing_adam["adam_state_dict"]
+    missing_adam_path = tmp_path / "missing_adam.pt"
+    atomic_torch_save(missing_adam_path, missing_adam)
+    with pytest.raises(ValueError, match="missing checkpoint state"):
+        training.run_training(replace(config, resume_from=str(missing_adam_path)))
+
+    with pytest.raises(ValueError, match="trajectory fingerprint"):
+        training.run_training(
+            replace(
+                config,
+                ising_accumulator_mu=0.5,
+                resume_from=config.checkpoint_path,
+            )
+        )
+
+    invalid_accumulator = deepcopy(checkpoint)
+    invalid_accumulator["ising_state_dict"]["accumulators"]["layer1.0"] = torch.zeros(
+        2, 3, dtype=torch.int8
+    )
+    invalid_accumulator_path = tmp_path / "invalid_accumulator.pt"
+    atomic_torch_save(invalid_accumulator_path, invalid_accumulator)
+    with pytest.raises(ValueError, match="accumulator shape"):
+        training.run_training(replace(config, resume_from=str(invalid_accumulator_path)))
+
+
+def test_resume_rejects_model_architecture_mismatch(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        training,
+        "build_model",
+        lambda _dataset, device, **_kwargs: TinyResumeBNN().to(device),
+    )
+    monkeypatch.setattr(training, "build_dataloaders", tiny_loaders)
+    config = TrainConfig(
+        mode="classic",
+        dataset="mnist",
+        model_variant="mnist_tiny_cnn",
+        epochs=1,
+        batch_size=2,
+        seed=2026,
+        checkpoint_path=str(tmp_path / "valid.pt"),
+        history_path=str(tmp_path / "history.json"),
+    )
+    training.run_training(config)
+    monkeypatch.setattr(
+        training,
+        "build_model",
+        lambda _dataset, device, **_kwargs: nn.Linear(2, 2, bias=False).to(device),
+    )
+
+    with pytest.raises(RuntimeError, match="state_dict"):
+        training.run_training(replace(config, resume_from=config.checkpoint_path))

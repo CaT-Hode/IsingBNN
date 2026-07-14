@@ -320,47 +320,57 @@ def test_experiment_directory_outputs():
             run_dir.rmdir()
 
 
-def test_resume_training_extends_history(tmp_path):
+def test_resume_training_uses_total_target_epochs(tmp_path):
     checkpoint_path = tmp_path / "resume_model.pt"
     history_path = tmp_path / "resume_history.json"
-
-    _run(
-        "train",
-        "--mode",
-        "classic",
-        "--dataset",
-        "mnist",
-        "--epochs",
-        "1",
-        "--batch_size",
-        "512",
-        "--num_workers",
-        "0",
-        "--history_path",
-        str(history_path),
-        "--checkpoint_path",
-        str(checkpoint_path),
+    config_path = tmp_path / "resume.toml"
+    config_path.write_text(
+        textwrap.dedent(
+            f"""
+            [training]
+            mode = "classic"
+            dataset = "mnist"
+            epochs = 2
+            batch_size = 512
+            num_workers = 0
+            seed = 2026
+            max_train_batches_per_epoch = 1
+            max_test_batches = 1
+            history_path = "{history_path.as_posix()}"
+            checkpoint_path = "{checkpoint_path.as_posix()}"
+            """
+        ).strip(),
+        encoding="utf-8",
+    )
+    config = TrainConfig(
+        mode="classic",
+        dataset="mnist",
+        epochs=2,
+        batch_size=512,
+        num_workers=0,
+        seed=2026,
+        max_train_batches_per_epoch=1,
+        max_test_batches=1,
+        history_path=str(history_path),
+        checkpoint_path=str(checkpoint_path),
     )
 
+    def interrupt_after_first_epoch(completed_epoch, _checkpoint_path):
+        assert completed_epoch == 1
+        raise RuntimeError("simulated CLI interruption")
+
+    with pytest.raises(RuntimeError, match="simulated CLI interruption"):
+        training.run_training(config, epoch_checkpoint_callback=interrupt_after_first_epoch)
+
     _run(
         "train",
-        "--mode",
-        "classic",
-        "--dataset",
-        "mnist",
-        "--epochs",
-        "1",
-        "--batch_size",
-        "512",
-        "--num_workers",
-        "0",
-        "--history_path",
-        str(history_path),
-        "--checkpoint_path",
-        str(checkpoint_path),
+        "--config",
+        str(config_path),
         "--resume_from",
         str(checkpoint_path),
     )
 
     history = json.loads(history_path.read_text(encoding="utf-8"))
     assert len(history) == 2
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    assert checkpoint["next_epoch"] == 2
