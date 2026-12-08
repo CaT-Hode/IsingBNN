@@ -523,3 +523,117 @@ def test_resume_training_uses_total_target_epochs(tmp_path):
     assert len(history) == 2
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     assert checkpoint["next_epoch"] == 2
+
+
+def test_ising_hooks_have_backward_data_accepts_x_and_dz_without_z():
+    class _StubOptimizer:
+        def __init__(self, record):
+            self.record = record
+
+    assert training._ising_hooks_have_backward_data(None) is True
+    assert training._ising_hooks_have_backward_data(
+        _StubOptimizer({"conv2": {"X": torch.zeros(1), "dZ": torch.zeros(1)}})
+    ) is True
+    assert training._ising_hooks_have_backward_data(
+        _StubOptimizer({"conv2": {"X": torch.zeros(1)}})
+    ) is False
+    assert training._ising_hooks_have_backward_data(_StubOptimizer({})) is False
+
+
+def test_recommended_toml_configs_load_and_build_valid_pipelines():
+    from main import build_model, build_optimizers
+
+    expected_configs = {
+        "train_mnist_ising.toml": ("mnist", "mnist_tiny_cnn", 0),
+        "train_cifar_shallow_wide_ising.toml": ("cifar10", "cifar_shallow_wide", 4),
+        "train_cifar_shallow_wide_ising_stable.toml": ("cifar10", "cifar_shallow_wide", 0),
+        "train_cifar_bresnet20_ising.toml": ("cifar10", "bresnet20", 0),
+    }
+    parser = build_parser()
+    for filename, (dataset, variant, acc_bits) in expected_configs.items():
+        config_path = ROOT / "configs" / filename
+        assert config_path.exists(), f"Missing recommended config: {filename}"
+        args = parser.parse_args(["train", "--config", str(config_path)])
+        config = _train_config_from_namespace(args)
+
+        assert config.mode == "ising"
+        assert config.dataset == dataset
+        assert config.model_variant == variant
+        assert config.ising_sweeps == 4
+        assert config.ising_stage_wise is True
+        assert config.ising_gamma == pytest.approx(0.1)
+        assert config.ising_target_rms_floor == pytest.approx(1e-8)
+        assert config.ising_target_step_rms_max == pytest.approx(0.25)
+        assert config.ising_coupling_quant_method == "int_sym_augmented"
+        assert config.ising_coupling_quant_bits == 8
+        assert config.ising_accumulator_bits == acc_bits
+
+        model = build_model(config.dataset, torch.device("cpu"), model_variant=config.model_variant)
+        adam_opt, ising_opt = build_optimizers(
+            model=model,
+            mode=config.mode,
+            lr=config.lr,
+            ising_sweeps=config.ising_sweeps,
+            ising_beta_init=config.ising_beta_init,
+            ising_beta_final=config.ising_beta_final,
+            ising_beta_sweep_schedule=config.ising_beta_sweep_schedule,
+            ising_update_prob=config.ising_update_prob,
+            ising_eta=config.ising_eta,
+            ising_gamma=config.ising_gamma,
+            ising_target_ema_decay=config.ising_target_ema_decay,
+            ising_target_rms_floor=config.ising_target_rms_floor,
+            ising_target_step_rms_max=config.ising_target_step_rms_max,
+            ising_stage_wise=config.ising_stage_wise,
+            ising_update_mode=config.ising_update_mode,
+            ising_force_scale_mode=config.ising_force_scale_mode,
+            ising_coupling_quant_method=config.ising_coupling_quant_method,
+            ising_coupling_quant_bits=config.ising_coupling_quant_bits,
+            ising_accumulator_bits=config.ising_accumulator_bits,
+            ising_accumulator_mu=config.ising_accumulator_mu,
+            ising_accumulator_deadzone=config.ising_accumulator_deadzone,
+        )
+        assert adam_opt is not None
+        assert ising_opt is not None
+        assert ising_opt.accumulator_bits == acc_bits
+
+
+def test_tuning_components_follow_direct_binary_and_whole_jaug_contract():
+    from models.bnn import BinaryConv2d, BinaryLinear
+    from tools.tuning import _build_tuning_components
+
+    device = torch.device("cpu")
+    model, adam_optimizer, ising_optimizer, criterion = _build_tuning_components(
+        num_sweeps=4,
+        update_prob=0.3,
+        eta=0.4,
+        batch_size=64,
+        device=device,
+    )
+
+    adam_param_ids = {
+        id(param)
+        for group in adam_optimizer.param_groups
+        for param in group["params"]
+    }
+    for module in model.modules():
+        if isinstance(module, (BinaryConv2d, BinaryLinear)):
+            assert module.direct is True
+            assert module.weight.requires_grad is False
+            assert id(module.weight) not in adam_param_ids
+            assert id(module.scale) in adam_param_ids
+
+    assert ising_optimizer.stage_wise is True
+    assert ising_optimizer.gamma == pytest.approx(0.1)
+    assert ising_optimizer.target_rms_floor == pytest.approx(1e-8)
+    assert ising_optimizer.target_step_rms_max == pytest.approx(0.25)
+    assert ising_optimizer.coupling_quant_method == "int_sym_augmented"
+    assert ising_optimizer.coupling_quant_bits == 8
+
+    inputs = torch.randn(2, 1, 28, 28, device=device)
+    targets = torch.tensor([0, 1], dtype=torch.long, device=device)
+    adam_optimizer.zero_grad()
+    loss = criterion(model(inputs), targets)
+    loss.backward()
+    adam_optimizer.step()
+    ising_optimizer.step()
+    assert ising_optimizer.stage_update_counts[ising_optimizer.stage_names[0]] == 1

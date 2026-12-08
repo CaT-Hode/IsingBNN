@@ -28,3 +28,5 @@ data/
 _iedm_*_render/
 *.docx
 docs.zip
+scratch/
+tmp_pdf_text.txt

@@ -2,12 +2,15 @@ import numpy as np
 
 class SimulatedAnnealingIsingMachine:
     """
-    Simulated Annealing solver for Ising Hamiltonian:
+    CPU serial Metropolis-Hastings Simulated Annealing reference solver for
+    the Ising Hamiltonian:
     Minimize: E(s) = s^T J s + h^T s
     Where s in {-1, 1}^N
 
-    This class provides a flexible topology for mapping neural network weights 
-    into standard Ising formulations.
+    Reference-only CPU implementation kept for unit verification
+    (``tests/test_ising.py``). Active neural-network training uses the batched
+    hardware-aligned parallel pSA solver ``PBitCUDAIsingMachine`` in
+    ``solver/cuda_ising.py`` (without Metropolis acceptance).
     """
     def __init__(self, num_sweeps=100, beta_init=0.1, beta_final=10.0, seed=None):
         self.num_sweeps = num_sweeps

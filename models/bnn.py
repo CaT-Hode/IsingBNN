@@ -294,7 +294,11 @@ class QuantizeINT8Linear(nn.Linear):
 
 class MNISTBNextLight(nn.Module):
     """
-    A lightweight BNext-style network suitable for MNIST.
+    Historical lightweight BNext-style prototype for MNIST.
+
+    Not registered in ``main.build_model``; retained only as an architectural
+    reference. Use ``MNISTTinyCNN`` or ``MNISTSimpleNoRes3Conv`` for active
+    MNIST training runs.
     """
     def __init__(self, num_classes=10):
         super(MNISTBNextLight, self).__init__()

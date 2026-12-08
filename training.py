@@ -521,7 +521,7 @@ def _ising_hooks_have_backward_data(ising_optimizer) -> bool:
     if ising_optimizer is None:
         return True
     return any(
-        "X" in record and "Z" in record and "dZ" in record
+        "X" in record and "dZ" in record
         for record in ising_optimizer.record.values()
     )
 

@@ -1,23 +1,28 @@
 # 文档总览
 
-`docs/` 只保留长期有价值的材料：理论说明、推导笔记、架构理解和后续稳定沉淀下来的开发文档。
+`docs/` 保留长期有价值的材料：正式多种子实验报告、项目交接总览、方法论说明、数学推导笔记与设计规格文档。
 
 ## 推荐阅读顺序
 
-1. `docs/research/基于伊辛机加速神经网络训练的混合量子新范式.md`
-   这份文档讲项目最核心的研究动机、Dynamic Target-QUBO 的总体思想、为什么要把经典计算和 Ising/QUBO 求解解耦。
-2. `docs/notes/ising_mapping_math.md`
-   这份文档讲二值层和 INT8 层的 Ising/QUBO 映射推导，是理解当前优化器设计边界和实现取舍的数学基础。
+1. [`docs/项目会话总结与交接.md`](项目会话总结与交接.md)
+   汇总全项目演进脉络、现役代码边界、实证数据口径与后续工作优先级，适合快速全面上手。
+2. 三份正式 3-seed 50-epoch 实验报告（按代码演进顺序）：
+   - [`docs/Ising_Training_Modernization_50Epoch_Report.md`](Ising_Training_Modernization_50Epoch_Report.md)：完整 `J_aug` 单次量化、每通道 EMA-RMS 与 `stage_wise` 分阶段轮换验证。
+   - [`docs/Ising_Accuracy_A2_Report.md`](Ising_Accuracy_A2_Report.md)：RMS-domain floor、目标步长上限裁剪、残差缩放 Hamming 信任域与 INT8/unquantized 严格配对基线。
+   - [`docs/CIFAR_Shallow_Wide_Ising_Report.md`](CIFAR_Shallow_Wide_Ising_Report.md)：`CIFARShallowWideBNN` 浅宽架构、持久 4-bit 累加器与 Phase 0–3 正式评估。
+3. 理论与数学基础：
+   - [`docs/research/基于伊辛机加速神经网络训练的混合量子新范式.md`](research/基于伊辛机加速神经网络训练的混合量子新范式.md)
+   - [`docs/notes/ising_mapping_math.md`](notes/ising_mapping_math.md)
 
 ## 目录说明
 
-- `docs/research/`
-  面向研究叙事和方法论说明，适合回答“项目想解决什么问题、理论上为什么可行”。
-- `docs/notes/`
-  面向公式、推导和实现细节，适合回答“当前代码里的映射、目标函数、近端项是怎么来的”。
+- `docs/superpowers/specs/` 与 `docs/superpowers/plans/`：Modernization、A2 与 Shallow-Wide 阶段的设计规格与实施计划。
+- `docs/research/`：研究动机与总体方法论叙事。
+- `docs/notes/`：局部回归映射、固定自旋增广与近端项数学推导。
+- 其余历史阶段报告（如量化扫描、高 beta 扫描、更新概率扫描等）保留用于追溯历史实验口径；对应旧协议脚本已归档在 [`tools/legacy/`](../tools/legacy/README.md)。
 
 ## 编写约定
 
-- 长期保留的说明文档放在 `docs/`，不要把临时实验记录、运行日志、一次性的分析截图直接提交到这里。
+- 长期保留的说明文档放在 `docs/`，不要把临时运行日志或一次性分析截图提交到这里。
 - 运行结果、曲线、checkpoint、调参输出统一视为运行时产物，放在 `outputs/`，并通过 `.gitignore` 忽略。
-- 如果后续新增开发说明，优先写成“稳定入口文档”，例如架构说明、实验规范、复现实验步骤，而不是一次性备忘。
+- 论文稿件与图表数据引用必须严格区分旧 split-J/H 协议与现役完整 `J_aug` 协议，以及离线显存 proxy 与 PyTorch 实测峰值显存口径。

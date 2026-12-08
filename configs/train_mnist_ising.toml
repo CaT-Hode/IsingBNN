@@ -1,18 +1,31 @@
+# Validated MNIST hardware-aligned whole-J_aug INT8 low-sweep recipe
+# Reference 3-seed 50-epoch formal accuracy: ~98.42-98.54% (Classic 99.40%)
 [training]
 mode = "ising"
 dataset = "mnist"
-epochs = 5
-batch_size = 128
+model_variant = "mnist_tiny_cnn"
+epochs = 50
+batch_size = 1024
+lr = 0.006
 num_workers = 2
-ising_sweeps = 150
+drop_last_train = true
+weight_decay = 1e-4
+ising_sweeps = 4
 ising_beta_init = 0.1
-ising_beta_final = 5.0
+ising_beta_init_schedule = "cosine_epoch"
+ising_beta_init_end = 0.3
+ising_beta_final = 10.0
+ising_beta_sweep_schedule = "cosine"
 ising_update_prob = 0.3
-ising_eta = 0.2
-ising_gamma = 0.01
+ising_update_mode = "probabilistic"
+ising_eta = 0.4
+ising_eta_schedule = "lr_ratio"
+ising_gamma = 0.1
 ising_target_ema_decay = 0.99
 ising_target_rms_floor = 1e-8
 ising_target_step_rms_max = 0.25
 ising_stage_wise = true
+ising_force_scale_mode = "theoretical_bound"
 ising_coupling_quant_method = "int_sym_augmented"
 ising_coupling_quant_bits = 8
+ising_accumulator_bits = 0
