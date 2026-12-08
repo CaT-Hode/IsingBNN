@@ -82,6 +82,8 @@ def build_dataloaders(
     train_dataset, test_dataset = build_datasets(dataset_name, data_dir=data_dir)
     generator = torch.Generator()
     generator.manual_seed(int(seed) if seed is not None else torch.initial_seed())
+    use_pin_memory = torch.cuda.is_available()
+    use_persistent_workers = num_workers > 0
     train_loader = DataLoader(
         train_dataset,
         batch_size=batch_size,
@@ -89,8 +91,17 @@ def build_dataloaders(
         generator=generator,
         num_workers=num_workers,
         drop_last=drop_last_train,
+        pin_memory=use_pin_memory,
+        persistent_workers=use_persistent_workers,
     )
-    test_loader = DataLoader(test_dataset, batch_size=1000, shuffle=False, num_workers=num_workers)
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=1000,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=use_pin_memory,
+        persistent_workers=use_persistent_workers,
+    )
     return train_loader, test_loader
 
 
@@ -101,4 +112,11 @@ def build_test_loader(
     num_workers: int = 2,
 ):
     _, test_dataset = build_datasets(dataset_name, data_dir=data_dir)
-    return DataLoader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+    return DataLoader(
+        test_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=torch.cuda.is_available(),
+        persistent_workers=num_workers > 0,
+    )

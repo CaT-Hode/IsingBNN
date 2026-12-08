@@ -81,6 +81,22 @@ def test_cifar_shallow_wide_shape_depth_and_parameter_budget():
 def test_cifar_default_and_shallow_wide_resolution_are_distinct():
     assert resolve_model_variant("cifar10", "mnist_tiny_cnn") == "bresnet20"
     assert resolve_model_variant("cifar10", "cifar_shallow_wide") == "cifar_shallow_wide"
+    assert resolve_model_variant("cifar10", "cifar_shallow_wide_bnext") == "cifar_shallow_wide_bnext"
+
+
+def test_cifar_shallow_wide_bnext_shape_and_binary_ratio():
+    model = build_model(
+        "cifar10", torch.device("cpu"), model_variant="cifar_shallow_wide_bnext"
+    )
+    binary_convs = [m for m in model.modules() if isinstance(m, BinaryConv2d)]
+    binary_weights = sum(m.weight.numel() for m in binary_convs)
+    total_parameters = sum(p.numel() for p in model.parameters())
+
+    assert model(torch.randn(2, 3, 32, 32)).shape == (2, 10)
+    assert len(binary_convs) == 8
+    assert binary_weights == 269_568
+    assert binary_weights / total_parameters > 0.90
+    assert all(hasattr(model, name) for name in ("layer1", "layer2", "layer3"))
 
 
 def test_simple_nores_mnist_variant_shape_and_binary_layer_count():

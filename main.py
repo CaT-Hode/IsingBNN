@@ -11,6 +11,7 @@ import torch.optim as optim
 from models.bnn import (
     BResNet20,
     CIFARShallowWideBNN,
+    CIFARShallowWideBNext,
     MNISTSimpleNoRes3Conv,
     MNISTTinyCNN,
     configure_binary_layers_for_ising,
@@ -36,7 +37,13 @@ BASE_LR = {
     "cifar10": 0.005,
 }
 
-MODEL_VARIANTS = ["mnist_tiny_cnn", "mnist_simple_nores_3conv", "bresnet20", "cifar_shallow_wide"]
+MODEL_VARIANTS = [
+    "mnist_tiny_cnn",
+    "mnist_simple_nores_3conv",
+    "bresnet20",
+    "cifar_shallow_wide",
+    "cifar_shallow_wide_bnext",
+]
 _CIFAR10_BRESNET20_ALIASES = {"mnist_tiny_cnn", "bresnet20", "cifar_bresnet20"}
 
 
@@ -89,7 +96,7 @@ def resolve_model_variant(dataset: str, model_variant: str) -> str:
     if dataset == "cifar10":
         if model_variant in _CIFAR10_BRESNET20_ALIASES:
             return "bresnet20"
-        if model_variant == "cifar_shallow_wide":
+        if model_variant in {"cifar_shallow_wide", "cifar_shallow_wide_bnext"}:
             return model_variant
         raise ValueError(f"Unsupported CIFAR-10 model_variant: {model_variant}")
     raise AssertionError(f"Unhandled dataset: {dataset}")
@@ -116,6 +123,8 @@ def build_model(
             return BResNet20(num_classes=10).to(device)
         if model_variant == "cifar_shallow_wide":
             return CIFARShallowWideBNN(num_classes=10).to(device)
+        if model_variant == "cifar_shallow_wide_bnext":
+            return CIFARShallowWideBNext(num_classes=10).to(device)
         raise ValueError(f"Unsupported CIFAR-10 model_variant: {model_variant}")
     raise AssertionError(f"Unhandled dataset: {dataset}")
 
@@ -154,6 +163,11 @@ def build_optimizers(
     ising_accumulator_bits: int = 0,
     ising_accumulator_mu: float = 0.25,
     ising_accumulator_deadzone: float = 0.25,
+    ising_residual_scale_mode: str = "none",
+    ising_residual_alpha: float = 1.0,
+    ising_accumulator_scale_mode: str = "residual_rms",
+    ising_fixed_spin_pins: int = 1,
+    ising_h_clip_ratio: float | None = None,
     compute_profile_scale_mode: str = "actual",
     weight_decay: float = 1e-4,
 ):
@@ -192,6 +206,11 @@ def build_optimizers(
             accumulator_bits=ising_accumulator_bits,
             accumulator_mu=ising_accumulator_mu,
             accumulator_deadzone=ising_accumulator_deadzone,
+            residual_scale_mode=ising_residual_scale_mode,
+            residual_alpha=ising_residual_alpha,
+            accumulator_scale_mode=ising_accumulator_scale_mode,
+            fixed_spin_pins=ising_fixed_spin_pins,
+            h_clip_ratio=ising_h_clip_ratio,
         )
         return _adamw_excluding(model, iter_binary_weight_parameters(model), lr, weight_decay), ising_optimizer
 
@@ -294,7 +313,13 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ising_target_step_rms_max", type=float, default=argparse.SUPPRESS, help="Maximum per-output-channel target-step RMS.")
     parser.add_argument("--ising_stage_wise", action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS, help="Alternate Ising updates across top-level binary stages.")
     parser.add_argument("--ising_eta_schedule", type=str, default=argparse.SUPPRESS, choices=["legacy_decay", "constant", "lr_ratio"], help="Schedule for Ising eta.")
-    parser.add_argument("--ising_force_scale_mode", type=str, default=argparse.SUPPRESS, choices=["theoretical_bound", "none", "batch_rms"], help="Force scaling mode applied inside the p-bit tanh.")
+    parser.add_argument(
+        "--ising_force_scale_mode",
+        type=str,
+        default=argparse.SUPPRESS,
+        choices=["theoretical_bound", "sqrt_fan_in", "ema_force_rms", "none", "batch_rms"],
+        help="Force scaling mode applied inside the p-bit tanh.",
+    )
     parser.add_argument("--ising_diagnostics", action="store_true", default=argparse.SUPPRESS, help="Record compact per-layer Ising solver diagnostics in history.")
     parser.add_argument("--ising_diagnostics_interval", type=int, default=argparse.SUPPRESS, help="Collect Ising diagnostics every N optimizer steps.")
     parser.add_argument("--ising_int_mac_diagnostics", action="store_true", default=argparse.SUPPRESS, help="Record integer-domain Ising MAC distributions before quant scale, force scale, beta, and tanh.")
@@ -320,6 +345,24 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ising_accumulator_bits", type=int, default=argparse.SUPPRESS, choices=[0, 4], help="Signed residual-vote accumulator bit width. Use 0 to disable or 4 to enable.")
     parser.add_argument("--ising_accumulator_mu", type=float, default=argparse.SUPPRESS, help="Accumulator field strength multiplier.")
     parser.add_argument("--ising_accumulator_deadzone", type=float, default=argparse.SUPPRESS, help="Residual deadzone as a fraction of per-output residual RMS.")
+    parser.add_argument(
+        "--ising_residual_scale_mode",
+        type=str,
+        default=argparse.SUPPRESS,
+        choices=["none", "curvature_aligned"],
+        help="How the local gradient residual is scaled relative to quadratic curvature J_diag.",
+    )
+    parser.add_argument("--ising_residual_alpha", type=float, default=argparse.SUPPRESS, help="Curvature-aligned residual field coefficient.")
+    parser.add_argument(
+        "--ising_accumulator_scale_mode",
+        type=str,
+        default=argparse.SUPPRESS,
+        choices=["residual_rms", "curvature_aligned"],
+        help="Scaling domain for the 4-bit accumulator field.",
+    )
+    parser.add_argument("--ising_fixed_spin_pins", type=_positive_int, default=argparse.SUPPRESS, help="Number of fixed +1 spin columns sharing H/(2*m) in whole-J_aug.")
+    parser.add_argument("--ising_h_clip_ratio", type=_optional_float, default=argparse.SUPPRESS, help="Optional outlier clamp ratio on H relative to sqrt(N)*J_diag.")
+    parser.add_argument("--ising_freeze_binary_control", action="store_true", default=argparse.SUPPRESS, help="Keep binary weights frozen at initialization (continuous-only lower-bound control).")
     parser.add_argument("--ising_loss_diagnostics", action="store_true", default=argparse.SUPPRESS, help="Sample isolated current- and next-batch loss deltas for Ising updates.")
     parser.add_argument("--ising_loss_diagnostics_interval", type=_positive_int, default=argparse.SUPPRESS, help="Sample Ising update loss every N actual Ising optimizer steps.")
     parser.add_argument("--compute_profile", action="store_true", default=argparse.SUPPRESS, help="Record compute/timing proxy metrics in history.")

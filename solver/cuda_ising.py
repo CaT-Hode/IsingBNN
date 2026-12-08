@@ -1,6 +1,6 @@
-import torch
-import numpy as np
 import math
+import numpy as np
+import torch
 
 
 _ABS_HIST_BOUNDS = [0.0] + [float(2**power) for power in range(0, 32)]
@@ -27,11 +27,13 @@ def _beta_schedule(beta_init, beta_final, num_sweeps, device, schedule):
 class PBitCUDAIsingMachine:
     """
     Massively Parallel Probabilistic Annealing (p-bit) Ising Solver using PyTorch/CUDA.
-    
-    Supports both single-problem and BATCHED multi-problem solving.
+
+    Supports both dense complete-J_aug batched solving (`solve_batch`) and
+    zero-replication shared-J0 exact factored GEMM solving (`solve_batch_factored`).
     All computation stays on GPU. Uses partial-synchronous (masked) updates
     to prevent dense-graph oscillations on fully-connected topologies.
     """
+
     def __init__(
         self,
         num_sweeps=100,
@@ -51,19 +53,19 @@ class PBitCUDAIsingMachine:
         self.update_mode = update_mode
         self._validate_update_mode()
         self._validate_sweeps()
-        
+
         if device is None:
-            self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         else:
             self.device = device
-            
+
         if seed is not None:
             torch.manual_seed(seed)
 
         self.last_diagnostics = None
         self.last_int_mac_diagnostics = None
         self.last_fixed_spin_values = None
-            
+
         # Pre-compute the beta schedule once per epoch-level schedule update.
         self._refresh_betas()
 
@@ -106,36 +108,171 @@ class PBitCUDAIsingMachine:
         self._validate_sweeps()
         self._refresh_betas()
 
-    def _update_mask(self, K, N, sweep_index, *, fixed_last=False):
+    def _update_mask(self, K, N, sweep_index, *, fixed_tail=0):
         if self.update_mode == "probabilistic":
             mask = (torch.rand(K, N, device=self.device) < self.update_prob).float()
-            if fixed_last:
-                mask[:, -1] = 0.0
+            if fixed_tail > 0:
+                mask[:, -fixed_tail:] = 0.0
             return mask
 
         cols = torch.arange(N, device=self.device).view(1, N)
         if self.update_mode == "even_odd":
             mask = ((cols + sweep_index) % 2 == 0).expand(K, N).float()
-            if fixed_last:
-                mask[:, -1] = 0.0
+            if fixed_tail > 0:
+                mask[:, -fixed_tail:] = 0.0
             return mask
 
         rows = torch.arange(K, device=self.device).view(K, 1)
         mask = ((rows + cols + sweep_index) % 2 == 0).float()
-        if fixed_last:
-            mask[:, -1] = 0.0
+        if fixed_tail > 0:
+            mask[:, -fixed_tail:] = 0.0
         return mask
-            
+
     def _to_tensor(self, x):
         """Convert input to a float32 tensor on self.device, zero-copy if already there."""
         if isinstance(x, np.ndarray):
             return torch.from_numpy(x).float().to(self.device)
-        elif isinstance(x, torch.Tensor):
+        if isinstance(x, torch.Tensor):
             if x.device == self.device and x.dtype == torch.float32:
                 return x
             return x.to(dtype=torch.float32, device=self.device)
+        return torch.tensor(x, dtype=torch.float32, device=self.device)
+
+    @staticmethod
+    def _init_diagnostic_accumulators(device):
+        zero = torch.tensor(0.0, dtype=torch.float64, device=device)
+        return {
+            "beta_force_sum": zero.clone(),
+            "beta_force_sq_sum": zero.clone(),
+            "beta_force_abs_max": torch.tensor(0.0, dtype=torch.float32, device=device),
+            "tanh_saturation_count": zero.clone(),
+            "force_count": 0.0,
+            "spin_flip_count": zero.clone(),
+            "spin_flip_total": zero.clone(),
+        }
+
+    @staticmethod
+    def _finalize_pbit_diagnostics(
+        diagnostic_stats,
+        *,
+        initial_energies: torch.Tensor,
+        final_energies: torch.Tensor,
+        best_energies: torch.Tensor,
+    ) -> dict:
+        force_count = max(diagnostic_stats["force_count"], 1.0)
+        beta_force_mean = float(diagnostic_stats["beta_force_sum"].item()) / force_count
+        beta_force_var = (
+            float(diagnostic_stats["beta_force_sq_sum"].item()) / force_count
+            - beta_force_mean * beta_force_mean
+        )
+        beta_force_std = max(beta_force_var, 0.0) ** 0.5
+        spin_flip_total = max(float(diagnostic_stats["spin_flip_total"].item()), 1.0)
+        return {
+            "initial_energy_mean": float(initial_energies.mean().item()),
+            "final_energy_mean": float(final_energies.mean().item()),
+            "best_energy_mean": float(best_energies.detach().mean().item()),
+            "energy_drop_mean": float((initial_energies - best_energies.detach()).mean().item()),
+            "best_energy_gap_mean": float((final_energies - best_energies.detach()).mean().item()),
+            "beta_force_mean": float(beta_force_mean),
+            "beta_force_std": float(beta_force_std),
+            "beta_force_abs_max": float(diagnostic_stats["beta_force_abs_max"].item()),
+            "tanh_saturation_rate": float(diagnostic_stats["tanh_saturation_count"].item()) / force_count,
+            "spin_flip_rate": float(diagnostic_stats["spin_flip_count"].item()) / spin_flip_total,
+        }
+
+    def solve_batch_factored(
+        self,
+        J0,
+        half_h,
+        init_states=None,
+        force_scale=1.0,
+        diagnostics=False,
+        fixed_spin_pins=1,
+    ):
+        """Solve a batch of shared-J0 fixed-spin augmented Ising systems via cuBLAS GEMM.
+
+        Mathematically equivalent to solve_batch on complete J_aug with shared J0
+        and m=fixed_spin_pins fixed +1 spins carrying half_h = H / (2*m), while
+        avoiding K-way J0 replication and caching JS across sweeps (1 + S GEMMs).
+        """
+        self.last_diagnostics = None
+        self.last_int_mac_diagnostics = None
+        self.last_fixed_spin_values = None
+
+        J0 = self._to_tensor(J0)
+        half_h = self._to_tensor(half_h)
+        force_scale_t = self._to_tensor(force_scale)
+        if J0.ndim != 2 or J0.shape[0] != J0.shape[1]:
+            raise ValueError("J0 must have shape [N, N]")
+        if half_h.ndim != 2 or half_h.shape[1] != J0.shape[0]:
+            raise ValueError("half_h must have shape [K, N] matching J0")
+        if type(fixed_spin_pins) is not int or fixed_spin_pins <= 0:
+            raise ValueError("fixed_spin_pins must be a positive integer")
+
+        K, N = half_h.shape
+        J0_t = J0.t()
+        h_half_total = half_h if fixed_spin_pins == 1 else half_h * float(fixed_spin_pins)
+
+        if init_states is not None:
+            S = self._to_tensor(init_states)
         else:
-            return torch.tensor(x, dtype=torch.float32, device=self.device)
+            S = torch.where(torch.randn(K, N, device=self.device) >= 0.0, 1.0, -1.0)
+
+        JS = S @ J0_t
+        energies = (S * JS).sum(dim=1) + 2.0 * (S * h_half_total).sum(dim=1)
+        initial_energies = energies.detach().clone() if diagnostics else None
+        best_S = S.clone()
+        best_E = energies.clone()
+        diagnostic_stats = self._init_diagnostic_accumulators(self.device) if diagnostics else None
+
+        for sweep_index, beta in enumerate(self._betas):
+            force = -2.0 * (JS + h_half_total)
+            beta_force = beta * force * force_scale_t
+            tanh_bf = torch.tanh(beta_force)
+
+            if diagnostics:
+                detached_bf = beta_force.detach()
+                diagnostic_stats["beta_force_sum"] += detached_bf.double().sum()
+                diagnostic_stats["beta_force_sq_sum"] += (detached_bf.double() * detached_bf.double()).sum()
+                diagnostic_stats["beta_force_abs_max"] = torch.maximum(
+                    diagnostic_stats["beta_force_abs_max"],
+                    detached_bf.abs().max(),
+                )
+                diagnostic_stats["tanh_saturation_count"] += (tanh_bf.detach().abs() > 0.99).double().sum()
+                diagnostic_stats["force_count"] += float(detached_bf.numel())
+
+            R = torch.rand(K, N, device=self.device) * 2.0 - 1.0
+            S_prop = torch.where(R + tanh_bf >= 0.0, 1.0, -1.0)
+            mask = self._update_mask(K, N, sweep_index, fixed_tail=0)
+            S_before = S if not diagnostics else S.clone()
+            S = mask * S_prop + (1.0 - mask) * S
+
+            if diagnostics:
+                changed = (S != S_before).double() * mask.double()
+                diagnostic_stats["spin_flip_count"] += changed.sum()
+                diagnostic_stats["spin_flip_total"] += mask.double().sum()
+
+            JS = S @ J0_t
+            energies = (S * JS).sum(dim=1) + 2.0 * (S * h_half_total).sum(dim=1)
+            improved = energies < best_E
+            best_E = torch.where(improved, energies, best_E)
+            best_S = torch.where(improved.unsqueeze(1), S, best_S)
+
+        if diagnostics:
+            self.last_diagnostics = self._finalize_pbit_diagnostics(
+                diagnostic_stats,
+                initial_energies=initial_energies,
+                final_energies=energies.detach(),
+                best_energies=best_E,
+            )
+
+        # Fixed spins are analytically clamped to +1; avoid any GPU->CPU sync.
+        self.last_fixed_spin_values = (
+            torch.ones(K, dtype=S.dtype)
+            if fixed_spin_pins == 1
+            else torch.ones(K, fixed_spin_pins, dtype=S.dtype)
+        )
+        return best_S
 
     def solve_batch(
         self,
@@ -145,6 +282,7 @@ class PBitCUDAIsingMachine:
         diagnostics=False,
         int_mac_diagnostics=False,
         int_mac_meta=None,
+        fixed_spin_pins=1,
     ):
         """Solve a batch of complete fixed-spin augmented Ising systems."""
         self.last_diagnostics = None
@@ -153,50 +291,62 @@ class PBitCUDAIsingMachine:
         J_aug = self._to_tensor(J_aug)
         force_scale_t = self._to_tensor(force_scale)
         if J_aug.ndim != 3 or J_aug.shape[-1] != J_aug.shape[-2]:
-            raise ValueError("J_aug must have shape [K, N+1, N+1]")
+            raise ValueError("J_aug must have shape [K, N+m, N+m]")
+        if type(fixed_spin_pins) is not int or fixed_spin_pins <= 0 or fixed_spin_pins >= J_aug.shape[-1]:
+            raise ValueError("fixed_spin_pins must be in [1, J_aug.shape[-1] - 1]")
 
         K = J_aug.shape[0]
-        N = J_aug.shape[-1] - 1
-        int_mac_payload = self._prepare_int_mac_payload(int_mac_meta, device=J_aug.device) if int_mac_diagnostics else None
-        
+        N = J_aug.shape[-1] - fixed_spin_pins
+        int_mac_payload = (
+            self._prepare_int_mac_payload(int_mac_meta, device=J_aug.device)
+            if int_mac_diagnostics
+            else None
+        )
+
         # Initialize K spin systems in parallel
         if init_states is not None:
             S = self._to_tensor(init_states)  # [K, N]
         else:
-            S = torch.sign(torch.randn(K, N, device=self.device))
-            S[S == 0] = 1.0
-        fixed_spin = torch.ones(K, 1, dtype=S.dtype, device=self.device)
+            S = torch.where(torch.randn(K, N, device=self.device) >= 0.0, 1.0, -1.0)
+        fixed_spin = torch.ones(K, fixed_spin_pins, dtype=S.dtype, device=self.device)
         S = torch.cat([S, fixed_spin], dim=1)
-        
-        # Track best solutions per problem
-        # Energy for each: E_k = S_ext,k @ J_aug,k @ S_ext,k
-        best_S = S.clone()
-        energies = self._energy(J_aug, S)
+
+        # Compute initial JS once and reuse across sweeps (1 + S matmuls total)
+        J_aug_t = J_aug.transpose(1, 2)
+        JS = torch.bmm(S.unsqueeze(1), J_aug_t).squeeze(1)
+        energies = (S * JS).sum(dim=1)
         initial_energies = energies.detach().clone() if diagnostics else None
+        best_S = S.clone()
         best_E = energies.clone()
-        
+
         S, best_S, best_E, diagnostic_payload = self._solve_batch_pbit(
-            J_aug,
+            J_aug_t,
             S,
+            JS,
+            energies,
             best_S,
             best_E,
             force_scale_t,
             trainable_N=N,
+            fixed_spin_pins=fixed_spin_pins,
             diagnostics=diagnostics,
             int_mac_payload=int_mac_payload,
             initial_energies=initial_energies,
         )
         self.last_diagnostics = diagnostic_payload
         self.last_int_mac_diagnostics = self._finalize_int_mac_diagnostics(int_mac_payload)
-        self.last_fixed_spin_values = best_S[:, -1].detach().cpu()
-        
+        self.last_fixed_spin_values = (
+            best_S[:, -1].detach()
+            if fixed_spin_pins == 1
+            else best_S[:, -fixed_spin_pins:].detach()
+        )
         return best_S[:, :N]
 
     def _prepare_int_mac_payload(self, int_mac_meta, *, device):
         if not int_mac_meta:
             return None
         payload = dict(int_mac_meta)
-        for key in ["J_aug_code", "J_code", "H_code", "scale", "zero_point"]:
+        for key in ["J_aug_code", "scale", "zero_point"]:
             value = payload.get(key)
             if isinstance(value, torch.Tensor):
                 payload[key] = value.to(device=device, dtype=torch.float32)
@@ -355,44 +505,31 @@ class PBitCUDAIsingMachine:
     @classmethod
     def _int_mac_values(cls, S: torch.Tensor, payload: dict, *, trainable_N: int):
         force_multiplier = float(payload.get("force_multiplier", -2.0))
-        if "J_aug_code" in payload:
-            J_aug_code = payload["J_aug_code"].to(dtype=torch.float32, device=S.device)
-            mac = torch.bmm(S.unsqueeze(1), J_aug_code.transpose(1, 2)).squeeze(1)
-            force = force_multiplier * mac[:, :trainable_N]
-            return mac[:, :trainable_N], force
-        if force_multiplier != -2.0:
-            raise ValueError("Non -2 integer force multiplier is only supported for augmented J/H diagnostics")
-        J_code = payload["J_code"].to(dtype=torch.float32, device=S.device)
-        H_code = payload["H_code"].to(dtype=torch.float32, device=S.device)
-        mac = S[:, :trainable_N] @ J_code.transpose(0, 1)
-        force = -2.0 * mac - H_code
-        return mac, force
+        if "J_aug_code" not in payload:
+            raise ValueError("Integer MAC diagnostics require complete augmented J_aug_code")
+        J_aug_code = payload["J_aug_code"].to(dtype=torch.float32, device=S.device)
+        mac = torch.bmm(S.unsqueeze(1), J_aug_code.transpose(1, 2)).squeeze(1)
+        force = force_multiplier * mac[:, :trainable_N]
+        return mac[:, :trainable_N], force
 
     def _solve_batch_pbit(
         self,
-        J_aug,
+        J_aug_t,
         S,
+        JS,
+        energies,
         best_S,
         best_E,
         force_scale,
         *,
         trainable_N,
+        fixed_spin_pins=1,
         diagnostics=False,
         int_mac_payload=None,
         initial_energies=None,
     ):
         K, N_ext = S.shape
-        diagnostic_stats = None
-        if diagnostics:
-            diagnostic_stats = {
-                "beta_force_sum": 0.0,
-                "beta_force_sq_sum": 0.0,
-                "beta_force_abs_max": 0.0,
-                "tanh_saturation_count": 0.0,
-                "force_count": 0.0,
-                "spin_flip_count": 0.0,
-                "spin_flip_total": 0.0,
-            }
+        diagnostic_stats = self._init_diagnostic_accumulators(self.device) if diagnostics else None
         if int_mac_payload is not None:
             initial_mac, initial_force = self._int_mac_values(S, int_mac_payload, trainable_N=trainable_N)
             self._record_int_values(
@@ -400,9 +537,7 @@ class PBitCUDAIsingMachine:
                 initial_force,
             )
         for sweep_index, beta in enumerate(self._betas):
-            # Force for all K systems simultaneously: [K, N]
-            # force_k = -2 * J_aug,k @ s_ext,k; the final fixed spin injects h.
-            JS = torch.bmm(S.unsqueeze(1), J_aug.transpose(1, 2)).squeeze(1)
+            # Force reuses cached JS from initial state or previous sweep.
             force = -2.0 * JS
             beta_force = beta * force * force_scale
             if int_mac_payload is not None:
@@ -410,63 +545,48 @@ class PBitCUDAIsingMachine:
                 self._record_int_values(int_mac_payload["accumulators"]["mac_int_pre_scale"], mac_int)
                 self._record_int_values(int_mac_payload["accumulators"]["force_int_pre_scale"], force_int)
 
+            tanh_bf = torch.tanh(beta_force)
             if diagnostics:
-                detached_beta_force = beta_force[:, :trainable_N].detach()
-                diagnostic_stats["beta_force_sum"] += float(detached_beta_force.sum().item())
-                diagnostic_stats["beta_force_sq_sum"] += float((detached_beta_force * detached_beta_force).sum().item())
-                diagnostic_stats["beta_force_abs_max"] = max(
+                detached_bf = beta_force[:, :trainable_N].detach()
+                diagnostic_stats["beta_force_sum"] += detached_bf.double().sum()
+                diagnostic_stats["beta_force_sq_sum"] += (detached_bf.double() * detached_bf.double()).sum()
+                diagnostic_stats["beta_force_abs_max"] = torch.maximum(
                     diagnostic_stats["beta_force_abs_max"],
-                    float(detached_beta_force.abs().max().item()),
+                    detached_bf.abs().max(),
                 )
-                tanh_values = torch.tanh(detached_beta_force)
-                diagnostic_stats["tanh_saturation_count"] += float((tanh_values.abs() > 0.99).sum().item())
-                diagnostic_stats["force_count"] += float(detached_beta_force.numel())
+                diagnostic_stats["tanh_saturation_count"] += (
+                    tanh_bf[:, :trainable_N].detach().abs() > 0.99
+                ).double().sum()
+                diagnostic_stats["force_count"] += float(detached_bf.numel())
 
-            # P-bit stochastic activation for all K*N spins at once
             R = torch.rand(K, N_ext, device=self.device) * 2.0 - 1.0
-            S_prop = torch.sign(R + torch.tanh(beta_force))
-            S_prop[S_prop == 0] = 1.0
+            S_prop = torch.where(R + tanh_bf >= 0.0, 1.0, -1.0)
 
-            # Partial-synchronous masked update.
             S_before = S if not diagnostics else S.clone()
-            mask = self._update_mask(K, N_ext, sweep_index, fixed_last=True)
+            mask = self._update_mask(K, N_ext, sweep_index, fixed_tail=fixed_spin_pins)
             S = mask * S_prop + (1.0 - mask) * S
-            S[:, -1] = 1.0
+            S[:, -fixed_spin_pins:] = 1.0
             if diagnostics:
-                changed = (S != S_before).float() * mask
-                diagnostic_stats["spin_flip_count"] += float(changed.sum().item())
-                diagnostic_stats["spin_flip_total"] += float(mask.sum().item())
-            best_S, best_E = self._update_best(J_aug, S, best_S, best_E)
+                changed = (S != S_before).double() * mask.double()
+                diagnostic_stats["spin_flip_count"] += changed.sum()
+                diagnostic_stats["spin_flip_total"] += mask.double().sum()
+
+            JS = torch.bmm(S.unsqueeze(1), J_aug_t).squeeze(1)
+            energies = (S * JS).sum(dim=1)
+            improved = energies < best_E
+            best_E = torch.where(improved, energies, best_E)
+            best_S = torch.where(improved.unsqueeze(1), S, best_S)
+
         diagnostics_payload = None
         if diagnostics:
-            final_energies = self._energy(J_aug, S).detach()
-            force_count = max(diagnostic_stats["force_count"], 1.0)
-            beta_force_mean = diagnostic_stats["beta_force_sum"] / force_count
-            beta_force_var = diagnostic_stats["beta_force_sq_sum"] / force_count - beta_force_mean * beta_force_mean
-            beta_force_std = max(beta_force_var, 0.0) ** 0.5
-            initial = initial_energies if initial_energies is not None else final_energies
-            diagnostics_payload = {
-                "initial_energy_mean": float(initial.mean().item()),
-                "final_energy_mean": float(final_energies.mean().item()),
-                "best_energy_mean": float(best_E.detach().mean().item()),
-                "energy_drop_mean": float((initial - best_E.detach()).mean().item()),
-                "best_energy_gap_mean": float((final_energies - best_E.detach()).mean().item()),
-                "beta_force_mean": float(beta_force_mean),
-                "beta_force_std": float(beta_force_std),
-                "beta_force_abs_max": float(diagnostic_stats["beta_force_abs_max"]),
-                "tanh_saturation_rate": float(diagnostic_stats["tanh_saturation_count"] / force_count),
-                "spin_flip_rate": float(
-                    diagnostic_stats["spin_flip_count"] / max(diagnostic_stats["spin_flip_total"], 1.0)
-                ),
-            }
+            initial = initial_energies if initial_energies is not None else energies.detach()
+            diagnostics_payload = self._finalize_pbit_diagnostics(
+                diagnostic_stats,
+                initial_energies=initial,
+                final_energies=energies.detach(),
+                best_energies=best_E,
+            )
         return S, best_S, best_E, diagnostics_payload
-
-    def _update_best(self, J_aug, S, best_S, best_E):
-        energies = self._energy(J_aug, S)
-        improved = energies < best_E
-        best_E[improved] = energies[improved]
-        best_S[improved] = S[improved]
-        return best_S, best_E
 
     @staticmethod
     def _energy(J_aug, S):

@@ -468,7 +468,7 @@ def test_hamming_field_uses_gradient_residual_per_channel():
     h_grad = torch.tensor([[3.0, 4.0], [0.0, 2.0]])
     H = -2.0 * (J @ w_old.t()).t() + h_grad
 
-    actual, effective = optimizer._apply_hamming_field(J, H, w_old)
+    actual, effective, _ = optimizer._apply_memory_fields("layer", J, H, w_old)
 
     expected = 0.5 * torch.sqrt(h_grad.square().mean(dim=1, keepdim=True))
     assert torch.allclose(effective, expected)
@@ -570,7 +570,8 @@ def test_disabled_accumulator_preserves_hamming_field_bit_for_bit():
     residual = torch.tensor([[3.0, 4.0], [0.0, 2.0]])
     H = residual - 2.0 * (J @ old.t()).t()
 
-    expected_h, expected_gamma = opt._apply_hamming_field(J, H, old)
+    expected_gamma = 0.5 * torch.sqrt(residual.square().mean(dim=1, keepdim=True))
+    expected_h = H - expected_gamma * old
     actual_h, actual_gamma, metrics = opt._apply_memory_fields("layer", J, H, old)
 
     assert torch.equal(actual_h, expected_h)
@@ -591,7 +592,8 @@ def test_unsampled_disabled_memory_fields_do_not_scalarize_diagnostic_metrics():
     old = torch.tensor([[1.0, -1.0]])
     residual = torch.tensor([[3.0, 4.0]])
     H = residual - 2.0 * (J @ old.t()).t()
-    expected_h, expected_gamma = opt._apply_hamming_field(J, H, old)
+    expected_gamma = 0.5 * torch.sqrt(residual.square().mean(dim=1, keepdim=True))
+    expected_h = H - expected_gamma * old
 
     with patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected host sync")):
         actual_h, actual_gamma, metrics = opt._apply_memory_fields(
@@ -1349,3 +1351,303 @@ def test_solver_supports_fixed_checkerboard_update_mask():
         [0.0, 1.0, 0.0, 1.0],
     ])
     assert torch.equal(mask, expected)
+
+
+@pytest.mark.parametrize(
+    ("method", "bits", "pins"),
+    [
+        ("none", 8, 1),
+        ("int_sym_augmented", 8, 1),
+        ("int_sym_augmented", 6, 1),
+        ("int_sym_augmented", 8, 4),
+        ("int_affine_augmented", 8, 1),
+        ("int_affine_augmented", 8, 4),
+        ("fp8_e4m3", 8, 1),
+        ("fp8_e5m2", 8, 1),
+    ],
+)
+def test_factored_quantization_matches_dense_whole_jaug(method, bits, pins):
+    from solver import quantization
+
+    torch.manual_seed(7)
+    N, K = 12, 5
+    A = torch.randn(N, N)
+    J = (A + A.t()) * 0.25
+    H = torch.randn(K, N) * 3.0
+
+    dense_aug = quantization.augment_couplings(J, H, fixed_spin_pins=pins)
+    dense_q = quantization.quantize_augmented_couplings(
+        dense_aug, method=method, bits=bits, collect_stats=True
+    )
+    fac_q = quantization.quantize_factored_couplings(
+        J, H, method=method, bits=bits, fixed_spin_pins=pins, collect_stats=True
+    )
+
+    assert torch.allclose(fac_q.J0_value, dense_q.value[0, :N, :N], atol=1e-6)
+    assert torch.allclose(fac_q.half_h_value, dense_q.value[:, :N, N], atol=1e-6)
+    assert fac_q.stats["total_elements"] == dense_q.stats["total_elements"]
+    assert fac_q.stats["quantized_element_ops"] == dense_q.stats["quantized_element_ops"]
+    assert fac_q.stats["mse"] == pytest.approx(dense_q.stats["mse"], rel=1e-5, abs=1e-7)
+    assert fac_q.stats["relative_mse"] == pytest.approx(dense_q.stats["relative_mse"], rel=1e-5, abs=1e-7)
+    assert fac_q.stats["max_abs_error"] == pytest.approx(dense_q.stats["max_abs_error"], rel=1e-5, abs=1e-7)
+    assert fac_q.stats["zero_rate"] == pytest.approx(dense_q.stats["zero_rate"], rel=1e-5, abs=1e-7)
+    assert fac_q.stats["saturation_rate"] == pytest.approx(dense_q.stats["saturation_rate"], rel=1e-5, abs=1e-7)
+
+
+@pytest.mark.parametrize("pins", [1, 4])
+def test_factored_solver_matches_dense_solver_deterministic(pins):
+    from solver.cuda_ising import PBitCUDAIsingMachine
+    from solver import quantization
+
+    torch.manual_seed(11)
+    N, K = 16, 4
+    A = torch.randn(N, N) * 0.1
+    J = A + A.t()
+    H = torch.randn(K, N) * 2.0
+    init = torch.where(torch.randn(K, N) >= 0, 1.0, -1.0)
+
+    dense_q = quantization.quantize_augmented_couplings(
+        quantization.augment_couplings(J, H, fixed_spin_pins=pins),
+        method="int_sym_augmented",
+        bits=8,
+    )
+    fac_q = quantization.quantize_factored_couplings(
+        J, H, method="int_sym_augmented", bits=8, fixed_spin_pins=pins
+    )
+
+    solver_dense = PBitCUDAIsingMachine(
+        num_sweeps=4, beta_init=2.0, beta_final=10.0,
+        update_mode="even_odd", device=torch.device("cpu"),
+    )
+    solver_fac = PBitCUDAIsingMachine(
+        num_sweeps=4, beta_init=2.0, beta_final=10.0,
+        update_mode="even_odd", device=torch.device("cpu"),
+    )
+
+    # Fix R = 2*0.5 - 1 = 0 so both solvers follow identical deterministic trajectories.
+    def _half_rand(*shape, device=None, **_kwargs):
+        return torch.full(shape, 0.5, device=device)
+
+    with patch("solver.cuda_ising.torch.rand", side_effect=_half_rand):
+        out_dense = solver_dense.solve_batch(
+            dense_q.value, init_states=init, force_scale=1.0 / N, diagnostics=True, fixed_spin_pins=pins
+        )
+        out_fac = solver_fac.solve_batch_factored(
+            fac_q.J0_value, fac_q.half_h_value, init_states=init, force_scale=1.0 / N, diagnostics=True, fixed_spin_pins=pins
+        )
+
+    assert torch.equal(out_fac, out_dense)
+    assert solver_fac.last_diagnostics["initial_energy_mean"] == pytest.approx(
+        solver_dense.last_diagnostics["initial_energy_mean"], rel=1e-5, abs=1e-5
+    )
+    assert solver_fac.last_diagnostics["best_energy_mean"] == pytest.approx(
+        solver_dense.last_diagnostics["best_energy_mean"], rel=1e-5, abs=1e-5
+    )
+
+
+def test_direct_residual_matches_binary_target_normal_equations():
+    torch.manual_seed(3)
+    conv = BinaryConv2d(4, 3, kernel_size=3, padding=1, bias=False)
+    conv.set_direct(True)
+    opt = DynamicTargetQUBOOptimizer(torch.nn.Sequential(conv), _CaptureSolver(), eta=0.2)
+    X = torch.where(torch.randn(5, 4, 6, 6) >= 0, 1.0, -1.0)
+    dZ = torch.randn(5, 3, 6, 6)
+    W_old = conv.weight.detach()
+    W_bin = opt._sign_no_zero(W_old.reshape(3, -1))
+
+    target_step = opt._compute_target_step("0", conv, dZ)
+    J_new, r_new = opt._conv_gram_and_residual(X, target_step, conv)
+    H_new = r_new - 2.0 * (W_bin @ J_new)
+
+    Z_bin = torch.nn.functional.conv2d(X, opt._sign_no_zero(W_old), None, conv.stride, conv.padding)
+    J_old, H_old = opt._conv_normal_equations(X, Z_bin - target_step, conv)
+    r_old = opt._gradient_residual(J_old, H_old, W_bin)
+
+    assert torch.allclose(J_new, J_old, atol=1e-5)
+    assert torch.allclose(H_new, H_old, atol=1e-4)
+    assert torch.allclose(r_new, r_old, atol=1e-4)
+
+
+def test_post_conv_and_linear_direct_scaling_matches_pre_scaling_grads():
+    torch.manual_seed(17)
+    conv = BinaryConv2d(3, 4, kernel_size=3, padding=1, bias=False)
+    conv.set_direct(True, scale_grad=True)
+    x = torch.randn(2, 3, 5, 5, requires_grad=True)
+    out = conv(x)
+    out.square().sum().backward()
+    x_grad_post = x.grad.clone()
+    s_grad_post = conv.scale.grad.clone()
+    assert conv.weight.grad is None
+
+    x_ref = x.detach().clone().requires_grad_(True)
+    s_ref = conv.scale.detach().clone().requires_grad_(True)
+    out_ref = torch.nn.functional.conv2d(
+        x_ref, conv.weight * s_ref.abs(), None, conv.stride, conv.padding
+    )
+    out_ref.square().sum().backward()
+
+    assert torch.allclose(out, out_ref, atol=1e-5)
+    assert torch.allclose(x_grad_post, x_ref.grad, atol=1e-5)
+    assert torch.allclose(s_grad_post, s_ref.grad, atol=1e-5)
+
+
+def test_factored_step_has_zero_host_item_syncs_when_diagnostics_disabled():
+    from solver.cuda_ising import PBitCUDAIsingMachine
+
+    torch.manual_seed(23)
+    conv = BinaryConv2d(4, 3, kernel_size=3, padding=1, bias=False)
+    conv.set_direct(True)
+    model = torch.nn.Sequential(conv)
+    solver = PBitCUDAIsingMachine(
+        num_sweeps=4, beta_init=1.0, beta_final=10.0,
+        update_prob=0.5, device=torch.device("cpu"),
+    )
+    opt = DynamicTargetQUBOOptimizer(
+        model, solver, eta=0.1, gamma=0.1,
+        coupling_quant_method="int_sym_augmented", coupling_quant_bits=8,
+        accumulator_bits=4, diagnostics=False,
+    )
+    x = torch.where(torch.randn(4, 4, 6, 6) >= 0, 1.0, -1.0)
+    loss = model(x).square().mean()
+    loss.backward()
+
+    with patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected host sync")):
+        opt.step()
+
+    summary = opt.state_summary()
+    assert "0" in summary["effective_gamma"]
+    assert "0" in opt.layer_effective_gammas
+
+
+def test_curvature_aligned_bop_momentum_unfreezes_and_lowers_loss():
+    from solver.cuda_ising import PBitCUDAIsingMachine
+
+    torch.manual_seed(31)
+    layer = BinaryLinear(16, 4, bias=False)
+    layer.set_direct(True)
+    with torch.no_grad():
+        layer.scale.fill_(1.0)
+        w_target = torch.where(torch.randn_like(layer.weight) >= 0, 1.0, -1.0)
+        # Initialize opposite to target so gradient pressure is unambiguous.
+        layer.weight.copy_(-w_target)
+
+    model = torch.nn.Sequential(layer)
+    solver = PBitCUDAIsingMachine(
+        num_sweeps=8,
+        beta_init=1.5,
+        beta_final=6.0,
+        update_prob=0.15,
+        device=torch.device("cpu"),
+    )
+    opt = DynamicTargetQUBOOptimizer(
+        model,
+        solver,
+        eta=0.1,
+        gamma=0.1,
+        force_scale_mode="ema_force_rms",
+        coupling_quant_method="int_sym_augmented",
+        coupling_quant_bits=8,
+        accumulator_bits=4,
+        accumulator_mu=2.0,
+        accumulator_deadzone=0.25,
+        residual_scale_mode="curvature_aligned",
+        residual_alpha=1.0,
+        accumulator_scale_mode="curvature_aligned",
+        fixed_spin_pins=8,
+        diagnostics=True,
+    )
+
+    X = torch.where(torch.randn(128, 16) >= 0, 1.0, -1.0)
+    Y = torch.nn.functional.linear(X, w_target)
+    initial_loss = torch.nn.functional.mse_loss(model(X), Y).item()
+    initial_w = layer.weight.detach().clone()
+
+    for _ in range(12):
+        model.zero_grad()
+        loss = torch.nn.functional.mse_loss(model(X), Y)
+        loss.backward()
+        opt.step()
+
+    final_loss = torch.nn.functional.mse_loss(model(X), Y).item()
+    hamming = (layer.weight.detach() != initial_w).float().mean().item()
+    assert hamming > 0.10
+    assert final_loss < initial_loss * 0.5
+
+
+def test_m_pin_fixed_spin_reduces_j0_int8_quantization_error():
+    from solver import quantization
+
+    torch.manual_seed(41)
+    N, K = 64, 16
+    X = torch.where(torch.randn(256, N) >= 0, 1.0, -1.0)
+    J = (X.t() @ X) / X.shape[0]
+    W = torch.where(torch.randn(K, N) >= 0, 1.0, -1.0)
+    H = -2.0 * (W @ J)
+
+    q_p1 = quantization.quantize_factored_couplings(
+        J, H, method="int_sym_augmented", bits=8, fixed_spin_pins=1, collect_stats=True
+    )
+    q_p16 = quantization.quantize_factored_couplings(
+        J, H, method="int_sym_augmented", bits=8, fixed_spin_pins=16, collect_stats=True
+    )
+    J0 = J.clone()
+    J0.fill_diagonal_(0.0)
+    mse_j_p1 = (q_p1.J0_value - J0).square().mean().item()
+    mse_j_p16 = (q_p16.J0_value - J0).square().mean().item()
+
+    assert mse_j_p16 < mse_j_p1 * 0.1
+    assert q_p16.stats["zero_rate"] < q_p1.stats["zero_rate"]
+
+
+def test_phase_b_defaults_preserve_legacy_trajectory_fingerprint():
+    from training import TrainConfig
+    from training_state import trajectory_fingerprint
+
+    legacy_cfg = TrainConfig(
+        mode="ising",
+        dataset="cifar10",
+        model_variant="cifar_shallow_wide",
+        epochs=50,
+        batch_size=256,
+        lr=0.01,
+        seed=2026,
+        ising_sweeps=4,
+        ising_beta_init=1.0,
+        ising_beta_final=10.0,
+        ising_update_prob=0.75,
+        ising_eta=0.1,
+        ising_gamma=0.1,
+        ising_coupling_quant_method="int_sym_augmented",
+        ising_accumulator_bits=4,
+        ising_loss_diagnostics=True,
+        ising_loss_diagnostics_interval=50,
+    )
+    fp_default = trajectory_fingerprint(legacy_cfg)
+    assert "ising_residual_scale_mode" not in fp_default["payload"]["train_config"]
+    assert "ising_fixed_spin_pins" not in fp_default["payload"]["train_config"]
+
+    phase_b_cfg = TrainConfig(
+        mode="ising",
+        dataset="cifar10",
+        model_variant="cifar_shallow_wide",
+        epochs=50,
+        batch_size=256,
+        lr=0.01,
+        seed=2026,
+        ising_sweeps=4,
+        ising_beta_init=1.0,
+        ising_beta_final=10.0,
+        ising_update_prob=0.75,
+        ising_eta=0.1,
+        ising_gamma=0.1,
+        ising_coupling_quant_method="int_sym_augmented",
+        ising_accumulator_bits=4,
+        ising_loss_diagnostics=True,
+        ising_loss_diagnostics_interval=50,
+        ising_residual_scale_mode="curvature_aligned",
+        ising_fixed_spin_pins=16,
+    )
+    fp_phase_b = trajectory_fingerprint(phase_b_cfg)
+    assert fp_phase_b["sha256"] != fp_default["sha256"]
+    assert fp_phase_b["payload"]["train_config"]["ising_residual_scale_mode"] == "curvature_aligned"
+    assert fp_phase_b["payload"]["train_config"]["ising_fixed_spin_pins"] == 16

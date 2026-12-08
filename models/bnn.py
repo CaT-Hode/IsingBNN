@@ -129,7 +129,25 @@ class BinaryConv2d(nn.Conv2d):
         return _scaled_binary_weight(self, dims=(1, 2, 3))
 
     def forward(self, input):
-        if self.direct or not self.training:
+        if self.direct:
+            out = F.conv2d(
+                input,
+                self.weight,
+                None,
+                self.stride,
+                self.padding,
+                self.dilation,
+                self.groups,
+            )
+            scale = self.scale.abs()
+            if not self.direct_scale_grad:
+                scale = scale.detach()
+            out = out * scale.view(1, -1, 1, 1)
+            if self.bias is not None:
+                out = out + self.bias.view(1, -1, 1, 1)
+            return out
+
+        if not self.training:
             bw = self.fixed_weight()
             return F.conv2d(input, bw, self.bias, self.stride,
                             self.padding, self.dilation, self.groups)
@@ -177,7 +195,17 @@ class BinaryLinear(nn.Linear):
         return _scaled_binary_weight(self, dims=1)
 
     def forward(self, input):
-        if self.direct or not self.training:
+        if self.direct:
+            out = F.linear(input, self.weight, None)
+            scale = self.scale.abs()
+            if not self.direct_scale_grad:
+                scale = scale.detach()
+            out = out * scale.view(1, -1)
+            if self.bias is not None:
+                out = out + self.bias
+            return out
+
+        if not self.training:
             bw = self.fixed_weight()
             return F.linear(input, bw, self.bias)
 
@@ -260,89 +288,6 @@ class QuantizeINT8Conv2d(nn.Conv2d):
         wq = self.get_quantized_weight()
         return F.conv2d(input, wq, self.bias, self.stride,
                         self.padding, self.dilation, self.groups)
-
-class QuantizeINT8Linear(nn.Linear):
-    """
-    Linear with strict BNext-style 8-bit quantization.
-    """
-    def __init__(self, *args, **kwargs):
-        super(QuantizeINT8Linear, self).__init__(*args, **kwargs)
-                
-    def get_quantized_weight(self):
-        W = self.weight
-        scaling_factor = 2.0 * torch.mean(torch.abs(W), dim=1, keepdim=True).detach()
-        W_norm = W / (scaling_factor + 1e-8)
-        
-        max_val = torch.amax(torch.abs(W_norm), dim=1, keepdim=True).detach()
-        step_size = 127.0 / (max_val + 1e-8)
-        
-        W_q_norm = torch.round(W_norm * step_size) / step_size
-        W_q = W_q_norm * scaling_factor
-        
-        if self.training:
-            return W + (W_q - W).detach()
-        return W_q
-
-    def forward(self, input):
-        # Head linear also uses 8-bit act in BNext
-        if self.training:
-            input = asymmetric_quantize(input, bits=8)
-            
-        wq = self.get_quantized_weight()
-        return F.linear(input, wq, self.bias)
-
-
-class MNISTBNextLight(nn.Module):
-    """
-    Historical lightweight BNext-style prototype for MNIST.
-
-    Not registered in ``main.build_model``; retained only as an architectural
-    reference. Use ``MNISTTinyCNN`` or ``MNISTSimpleNoRes3Conv`` for active
-    MNIST training runs.
-    """
-    def __init__(self, num_classes=10):
-        super(MNISTBNextLight, self).__init__()
-        
-        # First layer typically real-valued input (MNIST 1 channel), binary output
-        self.conv1 = BinaryConv2d(1, 16, kernel_size=3, padding=1, bias=False)
-        self.bn1 = nn.BatchNorm2d(16)
-        self.act1 = RSign2d(16)
-        
-        # Second layer binary in, binary out
-        self.conv2 = BinaryConv2d(16, 32, kernel_size=3, stride=2, padding=1, bias=False)
-        self.bn2 = nn.BatchNorm2d(32)
-        self.act2 = RSign2d(32)
-        
-        # Third layer binary in, binary out
-        self.conv3 = BinaryConv2d(32, 64, kernel_size=3, stride=2, padding=1, bias=False)
-        self.bn3 = nn.BatchNorm2d(64)
-        self.act3 = RSign2d(64)
-        
-        self.flatten = nn.Flatten()
-        
-        # 64 channels * 7 * 7 (since MNIST is 28x28, downsampled twice by 2)
-        self.fc = BinaryLinear(64 * 7 * 7, num_classes, bias=False)
-        
-    def forward(self, x):
-        # Normalize input x to be roughly around zero, MNIST is 0 to 1 -> -1 to 1 is fine
-        x = x * 2.0 - 1.0
-        
-        x = self.conv1(x)
-        x = self.bn1(x)
-        x = self.act1(x)
-        
-        x = self.conv2(x)
-        x = self.bn2(x)
-        x = self.act2(x)
-        
-        x = self.conv3(x)
-        x = self.bn3(x)
-        x = self.act3(x)
-        
-        x = self.flatten(x)
-        x = self.fc(x)
-        return x
-
 
 class MNISTTinyCNN(nn.Module):
     """
@@ -615,6 +560,97 @@ class CIFARShallowWideBNN(nn.Module):
         return nn.Sequential(*layers)
 
     def forward(self, x):
+        x = self.bn1(self.conv1(x))
+        x = self.layer3(self.layer2(self.layer1(x)))
+        return self.fc(self.flatten(self.pool(x)))
+
+
+class InfoRCP2d(nn.Module):
+    """Lightweight BNext-style Information-Recoupling channel attention gate.
+
+    Recouples full-precision pre-binarization channel context with the binary
+    convolution output using a small continuous bottleneck (reduction=8,
+    adding ~3.4% parameters to CIFARShallowWideBNext while keeping >91%
+    of total weights binary).
+    """
+
+    def __init__(self, in_channels: int, out_channels: int, reduction: int = 8):
+        super().__init__()
+        hidden = max(out_channels // reduction, 8)
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.fc1 = nn.Conv2d(in_channels, hidden, kernel_size=1, bias=True)
+        self.act = nn.Hardswish(inplace=True)
+        self.fc2 = nn.Conv2d(hidden, out_channels, kernel_size=1, bias=True)
+        self.gate = nn.Hardsigmoid(inplace=True)
+
+    def forward(self, x_fp: torch.Tensor, y_bin: torch.Tensor) -> torch.Tensor:
+        scale = self.gate(self.fc2(self.act(self.fc1(self.pool(x_fp)))))
+        return y_bin * scale
+
+
+class BNextInfoRCPBlock(nn.Module):
+    """True BNext-aligned residual block with per-conv shortcuts and Info-RCP gating."""
+
+    def __init__(self, in_channels: int, out_channels: int, stride: int = 1, reduction: int = 8):
+        super().__init__()
+        self.act1 = RSign2d(in_channels)
+        self.conv1 = BinaryConv2d(in_channels, out_channels, kernel_size=3, stride=stride, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.rcp1 = InfoRCP2d(in_channels, out_channels, reduction=reduction)
+        self.prelu1 = RPReLU2d(out_channels)
+
+        self.act2 = RSign2d(out_channels)
+        self.conv2 = BinaryConv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.rcp2 = InfoRCP2d(out_channels, out_channels, reduction=reduction)
+        self.prelu2 = RPReLU2d(out_channels)
+
+        self.shortcut = nn.Sequential()
+        if stride != 1 or in_channels != out_channels:
+            self.shortcut = nn.Sequential(
+                nn.AvgPool2d(kernel_size=stride, stride=stride) if stride != 1 else nn.Identity(),
+                nn.Conv2d(in_channels, out_channels, kernel_size=1, stride=1, bias=False),
+                nn.BatchNorm2d(out_channels),
+            )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        res1 = self.shortcut(x)
+        out = self.bn1(self.conv1(self.act1(x)))
+        out = self.prelu1(self.rcp1(x, out) + res1)
+
+        res2 = out
+        out = self.bn2(self.conv2(self.act2(out)))
+        out = self.prelu2(self.rcp2(res2, out) + res2)
+        return out
+
+
+class CIFARShallowWideBNext(nn.Module):
+    """Shallow-wide CIFAR-10 BNext architecture matching CIFARShallowWideBNN's binary backbone.
+
+    Uses widths [32, 64, 112], blocks [2, 1, 1] (8 binary 3x3 convolutions,
+    269,568 binary weights) upgraded with per-conv shortcuts and BNext Info-RCP
+    recoupling gates.
+    """
+
+    def __init__(self, num_classes: int = 10):
+        super().__init__()
+        self.in_channels = 32
+        self.conv1 = QuantizeINT8Conv2d(3, 32, kernel_size=3, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(32)
+        self.layer1 = self._make_layer(32, blocks=2, stride=1)
+        self.layer2 = self._make_layer(64, blocks=1, stride=2)
+        self.layer3 = self._make_layer(112, blocks=1, stride=2)
+        self.pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.flatten = nn.Flatten()
+        self.fc = nn.Linear(112, num_classes, bias=False)
+
+    def _make_layer(self, out_channels: int, blocks: int, stride: int) -> nn.Sequential:
+        layers = [BNextInfoRCPBlock(self.in_channels, out_channels, stride)]
+        self.in_channels = out_channels
+        layers.extend(BNextInfoRCPBlock(out_channels, out_channels, 1) for _ in range(1, blocks))
+        return nn.Sequential(*layers)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.bn1(self.conv1(x))
         x = self.layer3(self.layer2(self.layer1(x)))
         return self.fc(self.flatten(self.pool(x)))

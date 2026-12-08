@@ -7,7 +7,13 @@ import torch
 import torch.nn.functional as F
 
 from models.bnn import BinaryConv2d, BinaryLinear
-from solver.quantization import augment_couplings, quantize_augmented_couplings
+from solver.diagnostics import IsingDiagnosticsRecorder
+from solver.quantization import (
+    FACTORED_SUPPORTED_METHODS,
+    augment_couplings,
+    quantize_augmented_couplings,
+    quantize_factored_couplings,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,14 +39,14 @@ def _dynamo_disable(function):
 
 class DynamicTargetQUBOOptimizer:
     """
-    Hybrid Quantum-Classical Optimizer using Dynamic Target-QUBO.
-    
+    Hybrid Ising-Classical Optimizer for direct {-1, +1} binary weight updates.
+
     GPU-Accelerated Critical Path:
-    1. Gram matrix J = X^T X computed entirely on GPU
-    2. All K bias vectors h_k assembled as a single [K, N] tensor on GPU
-    3. Ising solver runs all K problems as one batched GPU operation
-    4. No CPU/numpy transfers until final weight injection
+    1. Chunked Gram matrix J = X^T X / M and residual r = (2/M) X^T target_step computed on GPU
+    2. Shared-J0 factored whole-J_aug quantization avoids K-way J replication
+    3. Batched cuBLAS GEMM pSA solver reuses JS across sweeps with zero hot-path CPU syncs
     """
+
     def __init__(
         self,
         model,
@@ -63,10 +69,16 @@ class DynamicTargetQUBOOptimizer:
         accumulator_bits: int = 0,
         accumulator_mu: float = 0.25,
         accumulator_deadzone: float = 0.25,
+        residual_scale_mode: str = "none",
+        residual_alpha: float = 1.0,
+        accumulator_scale_mode: str = "residual_rms",
+        fixed_spin_pins: int = 1,
+        h_clip_ratio: float | None = None,
     ):
         self.model = model
         self.ising_solver = ising_solver
         self.eta = eta
+        self._initial_eta = float(eta)
         self.schedule_epoch = 0
         self.gamma = float(0.0 if gamma is None else gamma)
         if self.gamma < 0.0:
@@ -80,7 +92,25 @@ class DynamicTargetQUBOOptimizer:
         self.accumulator_deadzone = float(accumulator_deadzone)
         if not math.isfinite(self.accumulator_deadzone) or not 0.0 <= self.accumulator_deadzone < 1.0:
             raise ValueError("accumulator_deadzone must be finite and in [0, 1)")
+        if residual_scale_mode not in {"none", "curvature_aligned"}:
+            raise ValueError(f"Unsupported residual_scale_mode: {residual_scale_mode!r}")
+        self.residual_scale_mode = residual_scale_mode
+        self.residual_alpha = float(residual_alpha)
+        if not math.isfinite(self.residual_alpha) or self.residual_alpha < 0.0:
+            raise ValueError("residual_alpha must be finite and non-negative")
+        if accumulator_scale_mode not in {"residual_rms", "curvature_aligned"}:
+            raise ValueError(f"Unsupported accumulator_scale_mode: {accumulator_scale_mode!r}")
+        self.accumulator_scale_mode = accumulator_scale_mode
+        if type(fixed_spin_pins) is not int or fixed_spin_pins <= 0:
+            raise ValueError("fixed_spin_pins must be a positive integer")
+        self.fixed_spin_pins = fixed_spin_pins
+        self.h_clip_ratio = None if h_clip_ratio is None else float(h_clip_ratio)
+        if self.h_clip_ratio is not None and (
+            not math.isfinite(self.h_clip_ratio) or self.h_clip_ratio <= 0.0
+        ):
+            raise ValueError("h_clip_ratio must be finite and positive, or None")
         self._accumulators = {}
+        self._force_rms_ema = {}
         self.target_ema_decay = float(target_ema_decay)
         if not 0.0 <= self.target_ema_decay < 1.0:
             raise ValueError("target_ema_decay must be in [0, 1)")
@@ -106,20 +136,31 @@ class DynamicTargetQUBOOptimizer:
         self.coupling_quant_bits = coupling_quant_bits
         self._diagnostic_step_index = 0
         self._int_mac_step_index = 0
-        self._diagnostic_epoch = {}
-        self._int_mac_epoch = {}
-        self._quantization_epoch = {}
-        self._compute_epoch = {}
+        self._recorder = IsingDiagnosticsRecorder()
         self.record = {}
         self.layer_force_scales = {}
-        self.layer_effective_gammas = {}
+        self._layer_effective_gammas = {}
+        self._effective_gamma_tensors = {}
         self._layer_stages = self._build_layer_stages()
         ordered_stages = tuple(dict.fromkeys(self._layer_stages.values()))
         self.stage_names = ordered_stages if self.stage_wise else ("all",)
         self._stage_index = 0
         self.stage_update_counts = {stage: 0 for stage in self.stage_names}
-        
+
         self._register_hooks()
+
+    @property
+    def layer_effective_gammas(self):
+        if self._effective_gamma_tensors:
+            for layer_name, tensor in self._effective_gamma_tensors.items():
+                self._layer_effective_gammas[layer_name] = self._rms_summary(tensor)
+            self._effective_gamma_tensors.clear()
+        return self._layer_effective_gammas
+
+    @layer_effective_gammas.setter
+    def layer_effective_gammas(self, value):
+        self._effective_gamma_tensors.clear()
+        self._layer_effective_gammas = dict(value)
 
     def _register_hooks(self):
         for name, module in self._iter_binary_modules():
@@ -142,7 +183,7 @@ class DynamicTargetQUBOOptimizer:
         return self.stage_names[self._stage_index]
 
     def _state_controls(self):
-        return {
+        controls = {
             "gamma": self.gamma,
             "target_ema_decay": self.target_ema_decay,
             "target_rms_floor": self.target_rms_floor,
@@ -155,6 +196,18 @@ class DynamicTargetQUBOOptimizer:
             "accumulator_mu": self.accumulator_mu,
             "accumulator_deadzone": self.accumulator_deadzone,
         }
+        # Only include Phase B controls when non-default so schema-v1 legacy checkpoints stay compatible.
+        if self.residual_scale_mode != "none":
+            controls["residual_scale_mode"] = self.residual_scale_mode
+        if self.residual_alpha != 1.0:
+            controls["residual_alpha"] = self.residual_alpha
+        if self.accumulator_scale_mode != "residual_rms":
+            controls["accumulator_scale_mode"] = self.accumulator_scale_mode
+        if self.fixed_spin_pins != 1:
+            controls["fixed_spin_pins"] = self.fixed_spin_pins
+        if self.h_clip_ratio is not None:
+            controls["h_clip_ratio"] = self.h_clip_ratio
+        return controls
 
     def _accumulator_state_dict(self):
         if self.accumulator_bits == 0:
@@ -479,6 +532,10 @@ class DynamicTargetQUBOOptimizer:
     def _is_active_layer(self, name):
         return not self.stage_wise or self._layer_stages.get(name) == self.active_stage
 
+    @staticmethod
+    def _scalar_float(value) -> float:
+        return float(value.item()) if isinstance(value, torch.Tensor) else float(value)
+
     def state_summary(self):
         target_rms = {}
         for layer_name, second_moment in self._target_second_moment.items():
@@ -496,11 +553,11 @@ class DynamicTargetQUBOOptimizer:
         target_step_clip_rate = {}
         for layer_name, diagnostics in self._target_rms_diagnostics.items():
             target_rms_divisor[layer_name] = self._rms_summary(diagnostics["divisor"])
-            target_floor_hit_rate[layer_name] = float(diagnostics["floor_hit_rate"])
+            target_floor_hit_rate[layer_name] = self._scalar_float(diagnostics["floor_hit_rate"])
             target_normalized_rms[layer_name] = self._rms_summary(diagnostics["normalized_rms"])
             target_step_rms_before[layer_name] = self._rms_summary(diagnostics["target_step_rms_before"])
             target_step_rms[layer_name] = self._rms_summary(diagnostics["target_step_rms"])
-            target_step_clip_rate[layer_name] = float(diagnostics["target_step_clip_rate"])
+            target_step_clip_rate[layer_name] = self._scalar_float(diagnostics["target_step_clip_rate"])
         return {
             "active_stage": self.active_stage,
             "stage_names": list(self.stage_names),
@@ -530,235 +587,33 @@ class DynamicTargetQUBOOptimizer:
                 return
             if name not in self.record:
                 self.record[name] = {}
-            self.record[name]['X'] = input[0].detach()
+            self.record[name]["X"] = input[0].detach()
         return _dynamo_disable(hook)
 
     def _get_backward_hook(self, name):
         def hook(module, grad_input, grad_output):
             if not self._is_active_layer(name):
                 return
-            self.record[name]['dZ'] = grad_output[0].detach()
+            self.record[name]["dZ"] = grad_output[0].detach()
         return _dynamo_disable(hook)
 
     def reset_diagnostics(self):
-        self._diagnostic_epoch = {}
-        self._int_mac_epoch = {}
-        self._quantization_epoch = {}
-        self._compute_epoch = {}
+        self._recorder.reset()
 
     def flush_diagnostics(self):
-        if not self.diagnostics:
-            return None
-        payload = {}
-        for layer_name, accumulator in self._diagnostic_epoch.items():
-            count = max(accumulator.get("count", 0), 1)
-            layer_payload = {
-                key: value / count
-                for key, value in accumulator.items()
-                if key not in {"count", "beta_force_abs_max"}
-            }
-            layer_payload["num_records"] = accumulator.get("count", 0)
-            layer_payload["beta_force_abs_max"] = accumulator.get("beta_force_abs_max", 0.0)
-            if layer_name in self.layer_force_scales:
-                layer_payload.update(self.layer_force_scales[layer_name])
-            payload[layer_name] = layer_payload
-        self._diagnostic_epoch = {}
-        return payload or None
-
-    @staticmethod
-    def _empty_distribution_accumulator():
-        return {
-            "count": 0,
-            "sum": 0.0,
-            "sq_sum": 0.0,
-            "min": None,
-            "max": None,
-            "abs_max": 0.0,
-            "overflow_int16_count": 0,
-            "overflow_int24_count": 0,
-            "overflow_int32_count": 0,
-            "abs_hist_counts": None,
-            "abs_hist_labels": None,
-            "signed_hist_counts": None,
-            "signed_hist_labels": None,
-        }
-
-    @staticmethod
-    def _merge_distribution(accumulator, stats):
-        count = int(stats.get("count") or 0)
-        if count <= 0:
-            return
-        mean = float(stats.get("mean") or 0.0)
-        std = float(stats.get("std") or 0.0)
-        accumulator["count"] += count
-        accumulator["sum"] += mean * count
-        accumulator["sq_sum"] += (std * std + mean * mean) * count
-        min_value = float(stats.get("min") or 0.0)
-        max_value = float(stats.get("max") or 0.0)
-        accumulator["min"] = min_value if accumulator["min"] is None else min(accumulator["min"], min_value)
-        accumulator["max"] = max_value if accumulator["max"] is None else max(accumulator["max"], max_value)
-        accumulator["abs_max"] = max(accumulator["abs_max"], float(stats.get("abs_max") or 0.0))
-        for key in ["overflow_int16_count", "overflow_int24_count", "overflow_int32_count"]:
-            accumulator[key] += int(stats.get(key) or 0)
-        for key in ["abs_hist_counts", "signed_hist_counts"]:
-            counts = stats.get(key)
-            if not counts:
-                continue
-            if accumulator[key] is None:
-                accumulator[key] = [0 for _ in counts]
-            accumulator[key] = [current + int(incoming) for current, incoming in zip(accumulator[key], counts, strict=True)]
-        for key in ["abs_hist_labels", "signed_hist_labels"]:
-            if accumulator[key] is None and stats.get(key):
-                accumulator[key] = list(stats[key])
-
-    @staticmethod
-    def _percentile_from_abs_hist(counts, labels, percentile: float):
-        if not counts:
-            return None
-        total = sum(counts)
-        if total <= 0:
-            return 0.0
-        threshold = total * percentile / 100.0
-        cumulative = 0
-        for index, count in enumerate(counts):
-            cumulative += count
-            if cumulative >= threshold:
-                if not labels:
-                    return float(index)
-                label = labels[min(index, len(labels) - 1)]
-                if "," in label and ")" in label:
-                    upper = label.split(",", 1)[1].split(")", 1)[0].replace("inf", "Infinity")
-                    try:
-                        return float(upper)
-                    except ValueError:
-                        return None
-                if "[" in label:
-                    lower = label.split("[", 1)[1].split(",", 1)[0].replace("inf", "Infinity")
-                    try:
-                        return float(lower)
-                    except ValueError:
-                        return None
-                return None
-        return None
-
-    @classmethod
-    def _finalize_distribution(cls, accumulator):
-        count = int(accumulator.get("count") or 0)
-        if count <= 0:
-            return {"count": 0}
-        mean = accumulator["sum"] / count
-        variance = max(accumulator["sq_sum"] / count - mean * mean, 0.0)
-        abs_max = float(accumulator["abs_max"])
-        required_bits = 1 if abs_max <= 0 else int(torch.ceil(torch.log2(torch.tensor(abs_max + 1.0))).item() + 1)
-        payload = {
-            "count": count,
-            "mean": float(mean),
-            "std": float(variance ** 0.5),
-            "min": float(accumulator["min"]),
-            "max": float(accumulator["max"]),
-            "abs_max": abs_max,
-            "required_signed_accumulator_bits": required_bits,
-            "overflow_int16_count": int(accumulator["overflow_int16_count"]),
-            "overflow_int24_count": int(accumulator["overflow_int24_count"]),
-            "overflow_int32_count": int(accumulator["overflow_int32_count"]),
-            "overflow_int16_rate": float(accumulator["overflow_int16_count"] / count),
-            "overflow_int24_rate": float(accumulator["overflow_int24_count"] / count),
-            "overflow_int32_rate": float(accumulator["overflow_int32_count"] / count),
-            "abs_hist_counts": accumulator["abs_hist_counts"] or [],
-            "abs_hist_labels": accumulator["abs_hist_labels"] or [],
-            "signed_hist_counts": accumulator["signed_hist_counts"] or [],
-            "signed_hist_labels": accumulator["signed_hist_labels"] or [],
-        }
-        for percentile in [50.0, 90.0, 95.0, 99.0, 99.9]:
-            key = f"abs_p{str(percentile).replace('.', '_')}"
-            payload[key] = cls._percentile_from_abs_hist(
-                payload["abs_hist_counts"],
-                payload["abs_hist_labels"],
-                percentile,
-            )
-        return payload
-
-    @staticmethod
-    def _scalar_stats(values):
-        if not values:
-            return None
-        tensor = torch.tensor(values, dtype=torch.float64)
-        return {
-            "count": int(tensor.numel()),
-            "mean": float(tensor.mean().item()),
-            "std": float(tensor.std(unbiased=False).item()),
-            "min": float(tensor.min().item()),
-            "max": float(tensor.max().item()),
-            "p50": float(torch.quantile(tensor, 0.50).item()),
-            "p90": float(torch.quantile(tensor, 0.90).item()),
-            "p99": float(torch.quantile(tensor, 0.99).item()),
-        }
+        return self._recorder.flush_diagnostics(
+            enabled=self.diagnostics,
+            layer_force_scales=self.layer_force_scales,
+        )
 
     def flush_int_mac_diagnostics(self):
-        if not self.int_mac_diagnostics:
-            return None
-        payload = {}
-        for layer_name, accumulator in self._int_mac_epoch.items():
-            layer_payload = {
-                "num_records": accumulator.get("count", 0),
-                "method": accumulator.get("method"),
-                "bits": accumulator.get("bits"),
-                "source": accumulator.get("source"),
-                "encoding": accumulator.get("encoding"),
-                "qmin": accumulator.get("qmin"),
-                "qmax": accumulator.get("qmax"),
-                "force_multiplier": accumulator.get("force_multiplier"),
-                "beta_effective_multiplier": accumulator.get("beta_effective_multiplier"),
-                "scale_stats": self._scalar_stats(accumulator.get("scale_values") or []),
-                "zero_point_stats": self._scalar_stats(accumulator.get("zero_point_values") or []),
-                "scale_events": accumulator.get("scale_events") or [],
-            }
-            for key in ["mac_int_pre_scale", "force_int_pre_scale", "initial_force_int_pre_scale"]:
-                layer_payload[key] = self._finalize_distribution(accumulator[key])
-            payload[layer_name] = layer_payload
-        self._int_mac_epoch = {}
-        return payload or None
+        return self._recorder.flush_int_mac(enabled=self.int_mac_diagnostics)
 
     def flush_quantization_stats(self):
-        payload = {}
-        for layer_name, accumulator in self._quantization_epoch.items():
-            count = max(accumulator.get("count", 0), 1)
-            layer_payload = {"num_records": accumulator.get("count", 0)}
-            for key, value in accumulator.items():
-                if key == "count":
-                    continue
-                if key in {"method", "bits", "source"} or key.endswith("_fp8_dtype"):
-                    layer_payload[key] = value
-                elif key == "quantized_element_ops":
-                    layer_payload[key] = value
-                    layer_payload[f"{key}_per_batch"] = value / count
-                elif key.endswith("_max") or key in {"max_abs_error", "scale_max"}:
-                    layer_payload[key] = value
-                elif isinstance(value, (int, float)):
-                    layer_payload[key] = value / count
-                else:
-                    layer_payload[key] = value
-            payload[layer_name] = layer_payload
-        self._quantization_epoch = {}
-        return payload or None
+        return self._recorder.flush_quantization()
 
     def flush_compute_stats(self):
-        payload = {}
-        for layer_name, accumulator in self._compute_epoch.items():
-            count = max(accumulator.get("count", 0), 1)
-            layer_payload = {"num_records": accumulator.get("count", 0)}
-            for key, value in accumulator.items():
-                if key == "count":
-                    continue
-                if key.endswith("_per_batch"):
-                    layer_payload[key] = value / count
-                elif isinstance(value, (int, float)):
-                    layer_payload[key] = value
-                else:
-                    layer_payload[key] = value
-            payload[layer_name] = layer_payload
-        self._compute_epoch = {}
-        return payload or None
+        return self._recorder.flush_compute()
 
     def _should_collect_diagnostics(self) -> bool:
         if not self.diagnostics:
@@ -771,147 +626,32 @@ class DynamicTargetQUBOOptimizer:
         return self._int_mac_step_index % self.int_mac_diagnostics_interval == 0
 
     def _record_diagnostics(self, layer_name, diagnostic_payload):
-        if not self.diagnostics or layer_name is None or not diagnostic_payload:
+        if not self.diagnostics:
             return
-        accumulator = self._diagnostic_epoch.setdefault(layer_name, {"count": 0})
-        accumulator["count"] += 1
-        for key, value in diagnostic_payload.items():
-            if value is None:
-                continue
-            if key == "beta_force_abs_max":
-                accumulator[key] = max(accumulator.get(key, float("-inf")), float(value))
-            else:
-                accumulator[key] = accumulator.get(key, 0.0) + float(value)
+        self._recorder.record_solver(layer_name, diagnostic_payload)
 
     def _record_int_mac_diagnostics(self, layer_name, diagnostic_payload):
-        if not self.int_mac_diagnostics or layer_name is None or not diagnostic_payload:
+        if not self.int_mac_diagnostics:
             return
-        accumulator = self._int_mac_epoch.setdefault(
-            layer_name,
-            {
-                "count": 0,
-                "scale_values": [],
-                "zero_point_values": [],
-                "scale_events": [],
-                "mac_int_pre_scale": self._empty_distribution_accumulator(),
-                "force_int_pre_scale": self._empty_distribution_accumulator(),
-                "initial_force_int_pre_scale": self._empty_distribution_accumulator(),
-            },
-        )
-        accumulator["count"] += 1
-        for key in ["method", "bits", "source", "encoding", "qmin", "qmax"]:
-            accumulator[key] = diagnostic_payload.get(key)
-        accumulator["force_multiplier"] = diagnostic_payload.get("force_multiplier")
-        accumulator["beta_effective_multiplier"] = diagnostic_payload.get("beta_effective_multiplier")
-        scale = diagnostic_payload.get("scale")
-        if scale is not None:
-            accumulator["scale_values"].append(float(scale))
-        zero_point = diagnostic_payload.get("zero_point")
-        if zero_point is not None:
-            accumulator["zero_point_values"].append(float(zero_point))
-        accumulator["scale_events"].append(
-            {
-                "layer": layer_name,
-                "record_index": accumulator["count"],
-                "method": diagnostic_payload.get("method"),
-                "bits": diagnostic_payload.get("bits"),
-                "source": diagnostic_payload.get("source"),
-                "encoding": diagnostic_payload.get("encoding"),
-                "scale": scale,
-                "scale_min": diagnostic_payload.get("scale_min"),
-                "scale_max": diagnostic_payload.get("scale_max"),
-                "zero_point": zero_point,
-                "qmin": diagnostic_payload.get("qmin"),
-                "qmax": diagnostic_payload.get("qmax"),
-                "force_multiplier": diagnostic_payload.get("force_multiplier"),
-                "beta_effective_multiplier": diagnostic_payload.get("beta_effective_multiplier"),
-            }
-        )
-        for key in ["mac_int_pre_scale", "force_int_pre_scale", "initial_force_int_pre_scale"]:
-            self._merge_distribution(accumulator[key], diagnostic_payload.get(key) or {})
+        self._recorder.record_int_mac(layer_name, diagnostic_payload)
 
     def _record_quantization(self, layer_name, quant_stats):
-        if layer_name is None or not quant_stats:
-            return
-        accumulator = self._quantization_epoch.setdefault(layer_name, {"count": 0})
-        accumulator["count"] += 1
-        accumulator["method"] = quant_stats.get("method")
-        accumulator["bits"] = quant_stats.get("bits")
-        accumulator["source"] = quant_stats.get("source")
-        accumulator["quantized_element_ops"] = accumulator.get("quantized_element_ops", 0.0) + float(
-            quant_stats.get("quantized_element_ops") or 0.0
-        )
-        for key in ["mse", "relative_mse", "zero_rate", "saturation_rate", "scale_mean", "scale_min"]:
-            if key in quant_stats and quant_stats[key] is not None:
-                accumulator[key] = accumulator.get(key, 0.0) + float(quant_stats[key])
-        for key in ["max_abs_error", "scale_max"]:
-            if key in quant_stats and quant_stats[key] is not None:
-                accumulator[key] = max(accumulator.get(key, 0.0), float(quant_stats[key]))
-        if "fp8_dtype" in quant_stats:
-            accumulator["fp8_dtype"] = quant_stats["fp8_dtype"]
-        for side in ["J", "H"]:
-            side_stats = quant_stats.get(side, {})
-            for key in ["mse", "relative_mse", "zero_rate", "saturation_rate", "scale_mean", "scale_min"]:
-                if key in side_stats and side_stats[key] is not None:
-                    accumulator[f"{side}_{key}"] = accumulator.get(f"{side}_{key}", 0.0) + float(side_stats[key])
-            for key in ["max_abs_error", "scale_max"]:
-                if key in side_stats and side_stats[key] is not None:
-                    flat_key = f"{side}_{key}_max"
-                    accumulator[flat_key] = max(accumulator.get(flat_key, 0.0), float(side_stats[key]))
-            if "fp8_dtype" in side_stats:
-                accumulator[f"{side}_fp8_dtype"] = side_stats["fp8_dtype"]
-        joint_stats = quant_stats.get("joint", {})
-        if joint_stats:
-            accumulator["joint_source"] = joint_stats.get("source")
-            for key in ["scale", "scale_mean", "scale_min", "log_min", "log_max", "zero_point", "augmented_elements"]:
-                if key in joint_stats and joint_stats[key] is not None:
-                    accumulator[f"joint_{key}"] = accumulator.get(f"joint_{key}", 0.0) + float(joint_stats[key])
-            for key in ["scale_max"]:
-                if key in joint_stats and joint_stats[key] is not None:
-                    flat_key = f"joint_{key}"
-                    accumulator[flat_key] = max(accumulator.get(flat_key, 0.0), float(joint_stats[key]))
+        self._recorder.record_quantization(layer_name, quant_stats)
 
-    def _record_compute_proxy(self, layer_name, *, M, D, K, sweeps):
-        if layer_name is None:
-            return
-        d_ext = D + 1
-        j_mac = M * D * D
-        h_mac = M * D * K
-        initial_force_mac = K * D * D
-        solver_mac = K * d_ext * d_ext * (1 + 2 * sweeps)
-        pbit_element_ops = K * d_ext * sweeps
-        j_aug_memory_writes = K * d_ext * d_ext
-        j_aug_elements = K * d_ext * d_ext
-        logical_bytes_per_element = (
-            4 if self.coupling_quant_method == "none" else math.ceil(self.coupling_quant_bits / 8)
+    def _record_compute_proxy(self, layer_name, *, M, D, K, sweeps, fixed_spin_pins: int = 1):
+        self._recorder.record_compute_proxy(
+            layer_name,
+            M=M,
+            D=D,
+            K=K,
+            sweeps=sweeps,
+            coupling_quant_method=self.coupling_quant_method,
+            coupling_quant_bits=self.coupling_quant_bits,
+            fixed_spin_pins=fixed_spin_pins,
         )
-        j_aug_logical_bytes = j_aug_elements * logical_bytes_per_element
-        quant_element_ops = D * D + K * D
-        accumulator = self._compute_epoch.setdefault(layer_name, {"count": 0})
-        accumulator["count"] += 1
-        accumulator["M"] = M
-        accumulator["D"] = D
-        accumulator["K"] = K
-        accumulator["sweeps"] = sweeps
-        for key, value in {
-            "ising_j_mac": j_mac,
-            "ising_h_mac": h_mac,
-            "ising_initial_force_mac": initial_force_mac,
-            "ising_solver_mac": solver_mac,
-            "ising_pbit_element_ops": pbit_element_ops,
-            "ising_j_aug_memory_writes": j_aug_memory_writes,
-            "ising_j_aug_elements": j_aug_elements,
-            "ising_j_aug_logical_bytes": j_aug_logical_bytes,
-            "ising_quant_element_ops_proxy": quant_element_ops,
-        }.items():
-            accumulator[key] = accumulator.get(key, 0.0) + float(value)
-            accumulator[f"{key}_per_batch"] = accumulator.get(f"{key}_per_batch", 0.0) + float(value)
 
     def step(self, *, capture_weights: bool = False) -> BinaryUpdateSnapshot | None:
-        """
-        Perform one block-coordinate update using the batched Ising Solver.
-        Features adaptive gradient normalization for Z_tilde objective target generation.
-        """
+        """Perform one block-coordinate update using the batched Ising Solver."""
         collect_diagnostics = self._should_collect_diagnostics()
         collect_int_mac_diagnostics = self._should_collect_int_mac_diagnostics()
         updated_stage = self.active_stage
@@ -927,11 +667,11 @@ class DynamicTargetQUBOOptimizer:
             X = rec["X"]
             dZ = rec["dZ"]
             W_old = module.weight.detach()
-            Z_tilde = self._binary_target(name, module, X, dZ, W_old)
-            new_W = self._solve_binary_batched(
+            target_step = self._compute_target_step(name, module, dZ)
+            new_W = self._solve_binary_from_step(
                 module,
                 X,
-                Z_tilde,
+                target_step,
                 W_old,
                 name,
                 collect_diagnostics,
@@ -969,18 +709,26 @@ class DynamicTargetQUBOOptimizer:
 
     @staticmethod
     def _sign_no_zero(weight):
-        weight_bin = torch.sign(weight)
-        weight_bin[weight_bin == 0] = 1.0
-        return weight_bin
+        return torch.where(weight >= 0, torch.ones_like(weight), -torch.ones_like(weight))
+
+    def _scaled_grad_binary(self, module, dZ):
+        if isinstance(module, BinaryLinear):
+            scale = module.scale.detach().abs().view(1, -1).clamp_min(1e-8)
+            return dZ.reshape(dZ.size(0), -1) * scale
+        if isinstance(module, BinaryConv2d):
+            scale = module.scale.detach().abs().view(1, -1, 1, 1).clamp_min(1e-8)
+            return dZ * scale
+        raise TypeError(f"Unsupported module type for binary target: {type(module)!r}")
+
+    def _compute_target_step(self, layer_name, module, dZ):
+        grad_binary = self._scaled_grad_binary(module, dZ)
+        return self._target_step(layer_name, module, grad_binary)
 
     def _binary_target(self, layer_name, module, X, dZ, W_old):
         W_old_bin = self._sign_no_zero(W_old)
         if isinstance(module, BinaryLinear):
-            scale = module.scale.detach().abs().view(1, -1).clamp_min(1e-8)
             Z_binary = F.linear(X.reshape(X.size(0), -1), W_old_bin, None)
-            grad_binary = dZ.reshape(dZ.size(0), -1) * scale
         elif isinstance(module, BinaryConv2d):
-            scale = module.scale.detach().abs().view(1, -1, 1, 1).clamp_min(1e-8)
             Z_binary = F.conv2d(
                 X,
                 W_old_bin,
@@ -990,10 +738,9 @@ class DynamicTargetQUBOOptimizer:
                 module.dilation,
                 module.groups,
             )
-            grad_binary = dZ * scale
         else:
             raise TypeError(f"Unsupported module type for binary target: {type(module)!r}")
-
+        grad_binary = self._scaled_grad_binary(module, dZ)
         return Z_binary - self._target_step(layer_name, module, grad_binary)
 
     def _target_step(self, layer_name, module, grad_binary):
@@ -1004,9 +751,15 @@ class DynamicTargetQUBOOptimizer:
             target_step, module, self.target_step_rms_max
         )
 
-        reduce_dims = self._target_reduce_dims(module)
-        normalized_rms = torch.sqrt(
-            normalized.detach().float().square().mean(dim=reduce_dims, keepdim=True)
+        abs_eta = abs(float(self.eta))
+        normalized_rms = (
+            target_step_rms_before / abs_eta
+            if abs_eta > 0.0
+            else torch.sqrt(
+                normalized.detach().float().square().mean(
+                    dim=self._target_reduce_dims(module), keepdim=True
+                )
+            )
         )
         diagnostics = self._target_rms_diagnostics[layer_name]
         diagnostics["normalized_rms"] = normalized_rms
@@ -1015,7 +768,7 @@ class DynamicTargetQUBOOptimizer:
         diagnostics["target_step_clip_rate"] = (
             0.0
             if self.target_step_rms_max is None
-            else (target_step_rms_before > self.target_step_rms_max).float().mean().item()
+            else (target_step_rms_before > self.target_step_rms_max).float().mean()
         )
         return target_step
 
@@ -1030,7 +783,7 @@ class DynamicTargetQUBOOptimizer:
             raise ValueError("max_rms must be finite and positive, or None")
         scale = (max_rms / before.clamp_min(torch.finfo(before.dtype).tiny)).clamp_max(1.0)
         clipped = value * scale.to(value.dtype)
-        after = torch.sqrt(clipped.detach().float().square().mean(dim=reduce_dims, keepdim=True))
+        after = before.clamp_max(max_rms)
         return clipped, before, after
 
     @staticmethod
@@ -1058,16 +811,13 @@ class DynamicTargetQUBOOptimizer:
         self._target_second_moment[layer_name] = updated
         raw_rms = torch.sqrt(updated).to(dtype=grad_binary.dtype)
         divisor = raw_rms.clamp_min(self.target_rms_floor)
-        normalized = self._normalize_target_gradient(grad_binary, divisor)
-        normalized_rms = torch.sqrt(
-            normalized.detach().float().square().mean(dim=reduce_dims, keepdim=True)
-        )
+        zero_rms = torch.zeros_like(second_moment)
         self._target_rms_diagnostics[layer_name] = {
             "divisor": divisor,
-            "floor_hit_rate": (raw_rms < self.target_rms_floor).float().mean().item(),
-            "normalized_rms": normalized_rms,
-            "target_step_rms_before": normalized_rms * abs(float(self.eta)),
-            "target_step_rms": normalized_rms * abs(float(self.eta)),
+            "floor_hit_rate": (raw_rms < self.target_rms_floor).float().mean(),
+            "normalized_rms": zero_rms,
+            "target_step_rms_before": zero_rms,
+            "target_step_rms": zero_rms,
             "target_step_clip_rate": 0.0,
         }
         return divisor
@@ -1103,12 +853,31 @@ class DynamicTargetQUBOOptimizer:
             force_scale = 1.0 / fan_in
             self._record_force_scale(layer_name, module, force_scale)
             return force_scale
+        if self.force_scale_mode == "sqrt_fan_in":
+            force_scale = 1.0 / math.sqrt(fan_in)
+            self._record_force_scale(layer_name, module, force_scale)
+            return force_scale
         if self.force_scale_mode == "batch_rms":
             if force is None:
                 raise ValueError("batch_rms force scaling requires the current force tensor")
             force_rms = torch.sqrt(torch.mean(force.detach() * force.detach()) + 1e-12).item()
             force_scale = 1.0 / max(force_rms, 1e-12)
             self._record_force_scale(layer_name, module, force_scale, force_rms=force_rms)
+            return force_scale
+        if self.force_scale_mode == "ema_force_rms":
+            if force is None:
+                raise ValueError("ema_force_rms force scaling requires the current force tensor")
+            batch_rms = torch.sqrt(torch.mean(force.detach().float().square()) + 1e-12)
+            key = layer_name or str(id(module))
+            prev = self._force_rms_ema.get(key)
+            if prev is None or prev.device != batch_rms.device:
+                updated = batch_rms
+            else:
+                updated = prev.mul(0.95).add(batch_rms, alpha=0.05)
+            self._force_rms_ema[key] = updated
+            force_rms_val = float(updated.clamp_min(1e-6).item())
+            force_scale = 1.0 / force_rms_val
+            self._record_force_scale(layer_name, module, force_scale, force_rms=force_rms_val)
             return force_scale
         raise ValueError(f"Unsupported force scale mode: {self.force_scale_mode}")
 
@@ -1150,16 +919,38 @@ class DynamicTargetQUBOOptimizer:
         return gram_sum / row_count, -2.0 * (cross_sum / row_count).t()
 
     @staticmethod
-    def _gradient_residual(J, H, W_old_bin) -> torch.Tensor:
-        return H + 2.0 * (J @ W_old_bin.t()).t()
+    def _conv_gram_and_residual(X, target_step, module, max_patch_rows=65536):
+        """Accumulate J = X^T X / M and r = (2/M) X^T target_step directly without extra conv2d."""
+        output_positions = target_step.shape[-2] * target_step.shape[-1]
+        batch_chunk = max(1, int(max_patch_rows) // max(output_positions, 1))
+        fan_in = module.weight.shape[1] * module.weight.shape[2] * module.weight.shape[3]
+        output_channels = module.weight.shape[0]
+        gram_sum = X.new_zeros((fan_in, fan_in))
+        residual_sum = X.new_zeros((fan_in, output_channels))
+        row_count = 0
 
-    def _apply_hamming_field(self, J, H, W_old_bin):
-        h_grad = self._gradient_residual(J, H, W_old_bin)
-        residual_rms = torch.sqrt(
-            h_grad.detach().float().square().mean(dim=1, keepdim=True)
-        )
-        effective_gamma = self.gamma * residual_rms
-        return H - effective_gamma.to(H.dtype) * W_old_bin, effective_gamma
+        for start in range(0, X.shape[0], batch_chunk):
+            stop = min(start + batch_chunk, X.shape[0])
+            patches = F.unfold(
+                X[start:stop],
+                kernel_size=module.kernel_size,
+                dilation=module.dilation,
+                padding=module.padding,
+                stride=module.stride,
+            )
+            X_chunk = patches.transpose(1, 2).reshape(-1, fan_in)
+            step_chunk = target_step[start:stop].permute(0, 2, 3, 1).reshape(-1, output_channels)
+            gram_sum.add_(X_chunk.t() @ X_chunk)
+            residual_sum.add_(X_chunk.t() @ step_chunk)
+            row_count += X_chunk.shape[0]
+
+        if row_count == 0:
+            raise ValueError("cannot build convolutional QUBO from an empty batch")
+        return gram_sum / row_count, 2.0 * (residual_sum / row_count).t()
+
+    @staticmethod
+    def _gradient_residual(J, H, W_old_bin) -> torch.Tensor:
+        return H + 2.0 * (W_old_bin @ J)
 
     def _accumulate_votes(
         self,
@@ -1182,6 +973,11 @@ class DynamicTargetQUBOOptimizer:
         self._accumulators[layer_name] = state
         return state, vote, residual_rms
 
+    def _eta_schedule_factor(self) -> float:
+        if self._initial_eta <= 0.0:
+            return 1.0
+        return max(0.0, float(self.eta) / self._initial_eta)
+
     def _apply_memory_fields(
         self,
         layer_name,
@@ -1189,15 +985,48 @@ class DynamicTargetQUBOOptimizer:
         H,
         W_old_bin,
         *,
+        precomputed_residual=None,
         collect_diagnostics=True,
     ) -> tuple[torch.Tensor, torch.Tensor, dict]:
-        residual = self._gradient_residual(J, H, W_old_bin)
-        if self.accumulator_bits == 0:
-            residual_rms = torch.sqrt(
+        residual = (
+            precomputed_residual
+            if precomputed_residual is not None
+            else self._gradient_residual(J, H, W_old_bin)
+        )
+        curvature_aligned = self.residual_scale_mode == "curvature_aligned"
+        acc_curvature_aligned = self.accumulator_scale_mode == "curvature_aligned"
+
+        if curvature_aligned or acc_curvature_aligned:
+            diag_scale = J.detach().diag().float().mean().clamp_min(1e-4)
+            eta_factor = self._eta_schedule_factor()
+        else:
+            diag_scale = None
+            eta_factor = 1.0
+
+        # Base linear field: in curvature_aligned mode, align channel-normalized residual
+        # to the single-bit quadratic curvature barrier 2*J_diag (annealed with eta_factor).
+        if curvature_aligned:
+            res_rms_raw = torch.sqrt(
                 residual.detach().float().square().mean(dim=1, keepdim=True)
             )
-            effective_gamma = self.gamma * residual_rms
-            H_total = H - effective_gamma.to(H.dtype) * W_old_bin
+            nonzero_mask = res_rms_raw > 1e-12
+            safe_rms = res_rms_raw.clamp_min(1e-12)
+            normalized_res = torch.where(nonzero_mask, residual.float() / safe_rms, torch.zeros_like(residual.float()))
+            base_h_anchor = H - residual  # == -2 * (W_old_bin @ J)
+            scaled_residual = (self.residual_alpha * eta_factor) * diag_scale * normalized_res
+            H_base = base_h_anchor + scaled_residual.to(H.dtype)
+        else:
+            H_base = H
+
+        if self.accumulator_bits == 0:
+            if curvature_aligned:
+                effective_gamma = (self.gamma * diag_scale).expand(H.shape[0], 1)
+            else:
+                residual_rms = torch.sqrt(
+                    residual.detach().float().square().mean(dim=1, keepdim=True)
+                )
+                effective_gamma = self.gamma * residual_rms
+            H_total = H_base - effective_gamma.to(H.dtype) * W_old_bin
             metrics = (
                 {
                     "mean_abs": 0.0,
@@ -1211,12 +1040,20 @@ class DynamicTargetQUBOOptimizer:
             return H_total, effective_gamma, metrics
 
         state, vote, residual_rms = self._accumulate_votes(layer_name, residual)
-        effective_gamma = self.gamma * residual_rms
-        accumulator_field = (
-            -self.accumulator_mu * residual_rms * state.to(residual_rms.dtype) / 7.0
-        )
+        if curvature_aligned:
+            effective_gamma = (self.gamma * diag_scale).expand(H.shape[0], 1)
+        else:
+            effective_gamma = self.gamma * residual_rms
+
+        if acc_curvature_aligned:
+            acc_scale = (self.accumulator_mu * eta_factor) * diag_scale
+            accumulator_field = -acc_scale * state.to(residual_rms.dtype) / 7.0
+        else:
+            accumulator_field = (
+                -self.accumulator_mu * residual_rms * state.to(residual_rms.dtype) / 7.0
+            )
         H_total = (
-            H
+            H_base
             - effective_gamma.to(H.dtype) * W_old_bin
             + accumulator_field.to(H.dtype)
         )
@@ -1265,28 +1102,16 @@ class DynamicTargetQUBOOptimizer:
         self._accumulators[layer_name] = torch.where(changed, torch.zeros_like(state), state)
         return changed.float().mean().item() if collect_diagnostics else 0.0
 
-    def _solve_ising_tensor(
+    def _finalize_solve_result(
         self,
-        J_aug,
+        result,
         init_states,
         dev,
         *,
-        force_scale=1.0,
-        layer_name=None,
-        diagnostics=False,
-        int_mac_diagnostics=False,
-        int_mac_meta=None,
-        memory_metrics=None,
+        layer_name,
+        diagnostics,
+        memory_metrics,
     ):
-        kwargs = {
-            "init_states": init_states,
-            "force_scale": force_scale,
-            "diagnostics": diagnostics,
-        }
-        if int_mac_diagnostics:
-            kwargs["int_mac_diagnostics"] = True
-            kwargs["int_mac_meta"] = int_mac_meta
-        result = self.ising_solver.solve_batch(J_aug, **kwargs)
         diagnostic_payload = getattr(self.ising_solver, "last_diagnostics", None)
         reset_rate = 0.0
         if memory_metrics is not None:
@@ -1311,14 +1136,58 @@ class DynamicTargetQUBOOptimizer:
                     accumulator_reset_rate=reset_rate,
                 )
         self._record_diagnostics(layer_name, diagnostic_payload)
-        self._record_int_mac_diagnostics(layer_name, getattr(self.ising_solver, "last_int_mac_diagnostics", None))
+        self._record_int_mac_diagnostics(
+            layer_name, getattr(self.ising_solver, "last_int_mac_diagnostics", None)
+        )
         return result.to(dtype=torch.float32, device=dev)
 
-    def _quantize_couplings(self, J_aug, layer_name, *, int_mac_diagnostics=False):
+    def _solve_ising_tensor(
+        self,
+        J_aug,
+        init_states,
+        dev,
+        *,
+        force_scale=1.0,
+        layer_name=None,
+        diagnostics=False,
+        int_mac_diagnostics=False,
+        int_mac_meta=None,
+        memory_metrics=None,
+        fixed_spin_pins=1,
+    ):
+        kwargs = {
+            "init_states": init_states,
+            "force_scale": force_scale,
+            "diagnostics": diagnostics,
+        }
+        if int_mac_diagnostics:
+            kwargs["int_mac_diagnostics"] = True
+            kwargs["int_mac_meta"] = int_mac_meta
+        if fixed_spin_pins != 1:
+            kwargs["fixed_spin_pins"] = fixed_spin_pins
+        result = self.ising_solver.solve_batch(J_aug, **kwargs)
+        return self._finalize_solve_result(
+            result,
+            init_states,
+            dev,
+            layer_name=layer_name,
+            diagnostics=diagnostics,
+            memory_metrics=memory_metrics,
+        )
+
+    def _quantize_couplings(
+        self,
+        J_aug,
+        layer_name,
+        *,
+        int_mac_diagnostics=False,
+        collect_stats=True,
+    ):
         result = quantize_augmented_couplings(
             J_aug,
             method=self.coupling_quant_method,
             bits=self.coupling_quant_bits,
+            collect_stats=collect_stats,
         )
         int_meta = None
         if int_mac_diagnostics and result.code is not None and result.scale is not None:
@@ -1337,6 +1206,14 @@ class DynamicTargetQUBOOptimizer:
             }
         self._record_quantization(layer_name, result.stats)
         return result.value, int_meta
+
+    def _can_use_factored_path(self, *, int_mac_diagnostics: bool) -> bool:
+        return (
+            not int_mac_diagnostics
+            and hasattr(self.ising_solver, "solve_batch_factored")
+            and self.coupling_quant_method in FACTORED_SUPPORTED_METHODS
+            and "_force_scale" not in self.__dict__
+        )
 
     def _solve_direct_binary_problem(
         self,
@@ -1378,6 +1255,7 @@ class DynamicTargetQUBOOptimizer:
         layer_name=None,
         diagnostics=False,
         int_mac_diagnostics=False,
+        precomputed_residual=None,
     ):
         W_old_bin = self._sign_no_zero(W_old_flat)
         H, effective_gamma, memory_metrics = self._apply_memory_fields(
@@ -1385,29 +1263,77 @@ class DynamicTargetQUBOOptimizer:
             J,
             H,
             W_old_bin,
+            precomputed_residual=precomputed_residual,
             collect_diagnostics=diagnostics,
         )
         if layer_name is not None:
-            self.layer_effective_gammas[layer_name] = self._rms_summary(effective_gamma)
-        J_aug_complete = augment_couplings(J, H)
-        J_aug, int_meta = self._quantize_couplings(
-            J_aug_complete,
-            layer_name,
-            int_mac_diagnostics=int_mac_diagnostics,
-        )
-        fixed_spin = torch.ones(W_old_bin.shape[0], 1, dtype=W_old_bin.dtype, device=W_old_bin.device)
-        initial_state_aug = torch.cat([W_old_bin, fixed_spin], dim=1)
-        initial_force = -2.0 * torch.bmm(
-            initial_state_aug.unsqueeze(1),
-            J_aug.transpose(1, 2),
-        ).squeeze(1)[:, :-1]
+            self._effective_gamma_tensors[layer_name] = effective_gamma.detach()
+
+        if self.h_clip_ratio is not None:
+            diag_scale = J.detach().diag().float().mean().clamp_min(1e-4)
+            h_limit = self.h_clip_ratio * math.sqrt(float(J.shape[0])) * diag_scale
+            H = H.clamp(-h_limit.to(H.dtype), h_limit.to(H.dtype))
+
+        pins = self.fixed_spin_pins
         self._record_compute_proxy(
             layer_name,
             M=sample_count,
             D=J.shape[0],
             K=H.shape[0],
             sweeps=getattr(self.ising_solver, "num_sweeps", 0),
+            fixed_spin_pins=pins,
         )
+
+        if self._can_use_factored_path(int_mac_diagnostics=int_mac_diagnostics):
+            quantized = quantize_factored_couplings(
+                J,
+                H,
+                method=self.coupling_quant_method,
+                bits=self.coupling_quant_bits,
+                fixed_spin_pins=pins,
+                collect_stats=diagnostics,
+            )
+            self._record_quantization(layer_name, quantized.stats)
+            initial_force = None
+            if self.force_scale_mode in {"batch_rms", "ema_force_rms"}:
+                initial_force = -2.0 * (
+                    W_old_bin @ quantized.J0_value.t()
+                    + float(quantized.fixed_spin_pins) * quantized.half_h_value
+                )
+            force_scale = self._force_scale(module, layer_name, force=initial_force)
+            result = self.ising_solver.solve_batch_factored(
+                quantized.J0_value,
+                quantized.half_h_value,
+                init_states=W_old_bin,
+                force_scale=force_scale,
+                diagnostics=diagnostics,
+                fixed_spin_pins=quantized.fixed_spin_pins,
+            )
+            solved = self._finalize_solve_result(
+                result,
+                W_old_bin,
+                dev,
+                layer_name=layer_name,
+                diagnostics=diagnostics,
+                memory_metrics=memory_metrics,
+            )
+            return solved.reshape(output_shape)
+
+        J_aug_complete = augment_couplings(J, H, fixed_spin_pins=pins)
+        J_aug, int_meta = self._quantize_couplings(
+            J_aug_complete,
+            layer_name,
+            int_mac_diagnostics=int_mac_diagnostics,
+            collect_stats=diagnostics or int_mac_diagnostics,
+        )
+        initial_force = None
+        if self.force_scale_mode in {"batch_rms", "ema_force_rms"} or "_force_scale" in self.__dict__:
+            fixed_spin = torch.ones(W_old_bin.shape[0], pins, dtype=W_old_bin.dtype, device=W_old_bin.device)
+            initial_state_aug = torch.cat([W_old_bin, fixed_spin], dim=1)
+            initial_force = -2.0 * torch.bmm(
+                initial_state_aug.unsqueeze(1),
+                J_aug.transpose(1, 2),
+            ).squeeze(1)[:, :-pins]
         result = self._solve_ising_tensor(
             J_aug,
             W_old_bin,
@@ -1418,25 +1344,88 @@ class DynamicTargetQUBOOptimizer:
             int_mac_diagnostics=int_mac_diagnostics and int_meta is not None,
             int_mac_meta=int_meta,
             memory_metrics=memory_metrics,
+            fixed_spin_pins=pins,
         )
         return result.reshape(output_shape)
 
-    def _solve_binary_batched(self, module, X, Z_tilde, W_old, layer_name=None, diagnostics=False, int_mac_diagnostics=False):
+    def _solve_binary_from_step(
+        self,
+        module,
+        X,
+        target_step,
+        W_old,
+        layer_name=None,
+        diagnostics=False,
+        int_mac_diagnostics=False,
+    ):
         dev = X.device
         if isinstance(module, BinaryLinear):
-            return self._solve_linear_batched(X, Z_tilde, W_old, module, dev, layer_name, diagnostics, int_mac_diagnostics)
+            X_2d = X.reshape(X.size(0), -1)
+            step_2d = target_step.reshape(target_step.size(0), -1)
+            W_old_bin = self._sign_no_zero(W_old)
+            J = self._gram_matrix(X_2d)
+            residual = 2.0 * ((X_2d.t() @ step_2d) / X_2d.shape[0]).t()
+            H = residual - 2.0 * (W_old_bin @ J)
+            return self._solve_direct_binary_couplings(
+                J,
+                H,
+                W_old,
+                module,
+                dev,
+                W_old.shape,
+                sample_count=X_2d.shape[0],
+                layer_name=layer_name,
+                diagnostics=diagnostics,
+                int_mac_diagnostics=int_mac_diagnostics,
+                precomputed_residual=residual,
+            )
         if isinstance(module, BinaryConv2d):
-            return self._solve_conv2d_batched(X, Z_tilde, W_old, module, dev, layer_name, diagnostics, int_mac_diagnostics)
+            Cout = module.weight.shape[0]
+            W_old_flat = W_old.reshape(Cout, -1)
+            W_old_bin = self._sign_no_zero(W_old_flat)
+            J, residual = self._conv_gram_and_residual(X, target_step, module)
+            H = residual - 2.0 * (W_old_bin @ J)
+            return self._solve_direct_binary_couplings(
+                J,
+                H,
+                W_old_flat,
+                module,
+                dev,
+                W_old.shape,
+                sample_count=X.shape[0] * target_step.shape[-2] * target_step.shape[-1],
+                layer_name=layer_name,
+                diagnostics=diagnostics,
+                int_mac_diagnostics=int_mac_diagnostics,
+                precomputed_residual=residual,
+            )
         raise TypeError(f"Unsupported binary module type: {type(module)!r}")
 
-    def _solve_linear_batched(self, X, Z_tilde, W_old, module, dev, layer_name=None, diagnostics=False, int_mac_diagnostics=False):
-        """
-        Batched solve for Linear layer.
-        J is shared (Gram matrix), H is [dout, din] — one row per output neuron.
-        """
-        X_2d = X.reshape(X.size(0), -1)              # [N, din]
-        Z_2d = Z_tilde.reshape(Z_tilde.size(0), -1)  # [N, dout]
+    def _solve_binary_batched(
+        self,
+        module,
+        X,
+        Z_tilde,
+        W_old,
+        layer_name=None,
+        diagnostics=False,
+        int_mac_diagnostics=False,
+    ):
+        dev = X.device
+        if isinstance(module, BinaryLinear):
+            return self._solve_linear_batched(
+                X, Z_tilde, W_old, module, dev, layer_name, diagnostics, int_mac_diagnostics
+            )
+        if isinstance(module, BinaryConv2d):
+            return self._solve_conv2d_batched(
+                X, Z_tilde, W_old, module, dev, layer_name, diagnostics, int_mac_diagnostics
+            )
+        raise TypeError(f"Unsupported binary module type: {type(module)!r}")
 
+    def _solve_linear_batched(
+        self, X, Z_tilde, W_old, module, dev, layer_name=None, diagnostics=False, int_mac_diagnostics=False
+    ):
+        X_2d = X.reshape(X.size(0), -1)
+        Z_2d = Z_tilde.reshape(Z_tilde.size(0), -1)
         return self._solve_direct_binary_problem(
             X_2d,
             Z_2d,
@@ -1449,13 +1438,10 @@ class DynamicTargetQUBOOptimizer:
             int_mac_diagnostics,
         )
 
-    def _solve_conv2d_batched(self, X, Z_tilde, W_old, module, dev, layer_name=None, diagnostics=False, int_mac_diagnostics=False):
-        """
-        Batched solve for Conv2d layer.
-        im2col unfold -> shared J, per-filter h vectors -> single batched solve.
-        """
+    def _solve_conv2d_batched(
+        self, X, Z_tilde, W_old, module, dev, layer_name=None, diagnostics=False, int_mac_diagnostics=False
+    ):
         Cout = module.weight.shape[0]
-
         J, H = self._conv_normal_equations(X, Z_tilde, module)
         return self._solve_direct_binary_couplings(
             J,

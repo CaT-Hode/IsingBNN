@@ -20,15 +20,26 @@ from main import build_criterion, build_model, build_optimizers, learning_rate_d
 from models.bnn import BinaryConv2d, BinaryLinear, configure_binary_layers_for_ising
 from training_diagnostics import LossDeltaTracker, apply_snapshot, isolated_loss
 from training_state import (
+    EVALUATION_ARTIFACT_SCHEMA_VERSION as _EVALUATION_ARTIFACT_SCHEMA_VERSION,
+    EVALUATION_ARTIFACT_TYPE as _EVALUATION_ARTIFACT_TYPE,
+    REQUIRED_CHECKPOINT_KEYS as _REQUIRED_CHECKPOINT_KEYS,
+    atomic_copy_file,
     atomic_torch_save,
     atomic_write_json,
+    build_best_evaluation_artifact as _best_evaluation_artifact,
+    build_checkpoint_payload as _checkpoint_payload,
     capture_dataloader_state,
     capture_rng_state,
     restore_dataloader_state,
     restore_rng_state,
     trajectory_fingerprint,
+    validate_adam_state as _validate_adam_state,
+    validate_checkpoint_components as _validate_checkpoint_components,
+    validate_checkpoint_header as _validate_checkpoint_header,
     validate_dataloader_state,
+    validate_model_state as _validate_model_state,
     validate_rng_state,
+    validate_scheduler_state as _validate_scheduler_state,
 )
 
 
@@ -131,12 +142,12 @@ class _ComputeProfiler:
                 return
             forward_mac = B * L * K * D
             backward_input_mac = forward_mac
-            if self.mode == "ising" and self.scale_mode == "frozen_scale_control":
+            if self.mode == "ising":
+                # Direct Ising mode applies learnable scale after the binary conv/linear,
+                # so autograd skips dense binary weight-gradient MACs completely.
                 effective_weight_grad_required = False
                 effective_weight_grad_mac = 0
             else:
-                # Classic and actual Ising both build an effective weight requiring
-                # gradient: classic via STE shadow weights, Ising via learnable scale.
                 effective_weight_grad_required = True
                 effective_weight_grad_mac = forward_mac
             binary_weight_elements = K * D
@@ -265,6 +276,12 @@ class TrainConfig:
     ising_accumulator_bits: int = 0
     ising_accumulator_mu: float = 0.25
     ising_accumulator_deadzone: float = 0.25
+    ising_residual_scale_mode: str = "none"
+    ising_residual_alpha: float = 1.0
+    ising_accumulator_scale_mode: str = "residual_rms"
+    ising_fixed_spin_pins: int = 1
+    ising_h_clip_ratio: float | None = None
+    ising_freeze_binary_control: bool = False
     ising_loss_diagnostics: bool = False
     ising_loss_diagnostics_interval: int = 1
     compute_profile: bool = False
@@ -342,21 +359,22 @@ def _set_random_seed(seed: int | None) -> None:
 
 def evaluate_model(model, data_loader, device, *, max_batches: int | None = None) -> float:
     model.eval()
-    correct = 0
+    correct_tensor = torch.zeros((), dtype=torch.long, device=device)
     total = 0
     progress = tqdm(data_loader, desc="[Test]", **_progress_kwargs(leave=False))
     with torch.no_grad():
         for batch_index, (data, target) in enumerate(progress):
             if max_batches is not None and batch_index >= max_batches:
                 break
-            data = data.to(device)
-            target = target.to(device)
+            data = data.to(device, non_blocking=True)
+            target = target.to(device, non_blocking=True)
             output = model(data)
-            predictions = output.argmax(dim=1, keepdim=True)
-            correct += predictions.eq(target.view_as(predictions)).sum().item()
+            predictions = output.argmax(dim=1)
+            correct_tensor += predictions.eq(target).sum()
             total += target.size(0)
-            progress.set_postfix(Acc=f"{100.0 * correct / total:.2f}%")
-    return 100.0 * correct / total if total else 0.0
+            if not progress.disable:
+                progress.set_postfix(Acc=f"{100.0 * correct_tensor.item() / total:.2f}%")
+    return 100.0 * correct_tensor.item() / total if total else 0.0
 
 
 def _build_ema_model(model, decay: float | None):
@@ -665,6 +683,12 @@ def _epoch_history(
         "ising_accumulator_bits": config.ising_accumulator_bits if config.mode == "ising" else None,
         "ising_accumulator_mu": config.ising_accumulator_mu if config.mode == "ising" else None,
         "ising_accumulator_deadzone": config.ising_accumulator_deadzone if config.mode == "ising" else None,
+        "ising_residual_scale_mode": config.ising_residual_scale_mode if config.mode == "ising" else None,
+        "ising_residual_alpha": config.ising_residual_alpha if config.mode == "ising" else None,
+        "ising_accumulator_scale_mode": config.ising_accumulator_scale_mode if config.mode == "ising" else None,
+        "ising_fixed_spin_pins": config.ising_fixed_spin_pins if config.mode == "ising" else None,
+        "ising_h_clip_ratio": config.ising_h_clip_ratio if config.mode == "ising" else None,
+        "ising_freeze_binary_control": config.ising_freeze_binary_control if config.mode == "ising" else None,
         "ising_loss_diagnostics": config.ising_loss_diagnostics if config.mode == "ising" else None,
         "ising_loss_diagnostics_interval": config.ising_loss_diagnostics_interval if config.mode == "ising" else None,
         "ising_update_loss": current_ising_update_loss,
@@ -721,52 +745,6 @@ def _save_checkpoint(
     atomic_torch_save(checkpoint_path, payload)
 
 
-_REQUIRED_CHECKPOINT_KEYS = {
-    "schema_version",
-    "trajectory_fingerprint",
-    "next_epoch",
-    "model_state_dict",
-    "best_model_state_dict",
-    "best_test_acc",
-    "adam_state_dict",
-    "scheduler_state_dict",
-    "ising_state_dict",
-    "ema_state_dict",
-    "ema_update_step",
-    "loss_diagnostic_step_index",
-    "rng_state",
-    "dataloader_state",
-    "history",
-    "config",
-}
-
-_EVALUATION_ARTIFACT_TYPE = "evaluation_only"
-_EVALUATION_ARTIFACT_SCHEMA_VERSION = 1
-
-
-def _validate_checkpoint_header(checkpoint, fingerprint: dict, target_epochs: int) -> int:
-    if not isinstance(checkpoint, Mapping):
-        raise ValueError("Resume checkpoint must contain a mapping")
-    if type(checkpoint.get("schema_version")) is not int or checkpoint.get("schema_version") != 2:
-        raise ValueError("Resume checkpoint schema_version must be 2")
-    missing = _REQUIRED_CHECKPOINT_KEYS - set(checkpoint)
-    if missing:
-        raise ValueError(f"Resume checkpoint is missing checkpoint state: {sorted(missing)}")
-    if checkpoint["trajectory_fingerprint"] != fingerprint:
-        raise ValueError("Resume checkpoint trajectory fingerprint does not match the requested training trajectory")
-    next_epoch = checkpoint["next_epoch"]
-    if type(next_epoch) is not int or not 0 <= next_epoch <= target_epochs:
-        raise ValueError("Resume checkpoint next_epoch is outside the requested total target")
-    history = checkpoint["history"]
-    if not isinstance(history, list) or len(history) != next_epoch:
-        raise ValueError("Resume checkpoint history length must equal next_epoch")
-    for key in ("ema_update_step", "loss_diagnostic_step_index"):
-        value = checkpoint[key]
-        if type(value) is not int or value < 0:
-            raise ValueError(f"Resume checkpoint {key} must be a non-negative integer")
-    return next_epoch
-
-
 def _validate_nonempty_training_trajectory(config: TrainConfig, train_loader) -> None:
     if type(config.epochs) is not int or config.epochs <= 0:
         raise ValueError("Training configuration would process zero training batches")
@@ -804,227 +782,6 @@ def _loss_diagnostic_eligible(
     interval: int,
 ) -> bool:
     return step_index % interval == 0 and batch_index < effective_batches - 1
-
-
-def _validate_model_state(model, state, *, name: str) -> None:
-    expected = model.state_dict()
-    if not isinstance(state, Mapping) or set(state) != set(expected):
-        raise RuntimeError(f"{name} state_dict keys do not match the requested model architecture")
-    for key, expected_tensor in expected.items():
-        value = state[key]
-        if not isinstance(value, torch.Tensor) or value.shape != expected_tensor.shape:
-            raise RuntimeError(
-                f"{name} state_dict tensor shape for {key!r} must be "
-                f"{tuple(expected_tensor.shape)}"
-            )
-        if value.dtype != expected_tensor.dtype:
-            raise ValueError(
-                f"{name} state_dict dtype for {key!r} must be "
-                f"{expected_tensor.dtype}, got {value.dtype}"
-            )
-
-
-def _validate_adam_state(adam_optimizer, state, *, next_epoch: int) -> None:
-    if not isinstance(state, Mapping) or set(state) != {"state", "param_groups"}:
-        raise ValueError("AdamW state must contain exact state and param_groups sections")
-    saved_groups = state["param_groups"]
-    saved_parameter_states = state["state"]
-    current_state = adam_optimizer.state_dict()
-    current_groups = current_state["param_groups"]
-    live_groups = adam_optimizer.param_groups
-    if not isinstance(saved_groups, list) or len(saved_groups) != len(current_groups):
-        raise ValueError("AdamW param_groups do not match the receiving optimizer")
-    if not isinstance(saved_parameter_states, Mapping):
-        raise ValueError("AdamW parameter state must be a mapping")
-
-    parameter_by_saved_id = {}
-    for group_index, (saved_group, current_group, live_group) in enumerate(
-        zip(saved_groups, current_groups, live_groups, strict=True)
-    ):
-        if not isinstance(saved_group, Mapping) or set(saved_group) != set(current_group):
-            raise ValueError(f"AdamW param_groups[{group_index}] keys do not match")
-        saved_ids = saved_group["params"]
-        live_parameters = live_group["params"]
-        if (
-            not isinstance(saved_ids, list)
-            or len(saved_ids) != len(live_parameters)
-            or any(type(identifier) is not int for identifier in saved_ids)
-        ):
-            raise ValueError(f"AdamW param_groups[{group_index}] parameter layout does not match")
-        for key, current_value in current_group.items():
-            if key in {"params", "lr"}:
-                continue
-            if type(saved_group[key]) is not type(current_value) or saved_group[key] != current_value:
-                raise ValueError(f"AdamW param_groups[{group_index}][{key!r}] does not match")
-        learning_rate = saved_group["lr"]
-        if isinstance(learning_rate, bool) or not isinstance(learning_rate, (int, float)) or not math.isfinite(learning_rate):
-            raise ValueError(f"AdamW param_groups[{group_index}] lr must be finite")
-        for saved_id, parameter in zip(saved_ids, live_parameters, strict=True):
-            if saved_id in parameter_by_saved_id:
-                raise ValueError(f"AdamW duplicate parameter id {saved_id}")
-            parameter_by_saved_id[saved_id] = parameter
-
-    saved_state_ids = set(saved_parameter_states)
-    if any(type(identifier) is not int for identifier in saved_state_ids):
-        raise ValueError("AdamW parameter state ids must be integers")
-    if not saved_state_ids <= set(parameter_by_saved_id):
-        raise ValueError("AdamW parameter state contains unknown parameter ids")
-    if next_epoch > 0 and saved_state_ids != set(parameter_by_saved_id):
-        raise ValueError("AdamW parameter state must cover every receiving parameter")
-    for parameter_id, parameter_state in saved_parameter_states.items():
-        parameter = parameter_by_saved_id[parameter_id]
-        group = next(
-            group for group in saved_groups if parameter_id in group["params"]
-        )
-        expected_keys = {"step", "exp_avg", "exp_avg_sq"}
-        if group["amsgrad"]:
-            expected_keys.add("max_exp_avg_sq")
-        if not isinstance(parameter_state, Mapping) or set(parameter_state) != expected_keys:
-            raise ValueError(f"AdamW state[{parameter_id}] keys must be {sorted(expected_keys)}")
-        step = parameter_state["step"]
-        if (
-            not isinstance(step, torch.Tensor)
-            or step.numel() != 1
-            or not step.is_floating_point()
-            or not torch.isfinite(step).all().item()
-            or step.item() < 0
-        ):
-            raise ValueError(f"AdamW state[{parameter_id}] step must be a finite scalar tensor")
-        for moment_name in expected_keys - {"step"}:
-            moment = parameter_state[moment_name]
-            if not isinstance(moment, torch.Tensor) or moment.shape != parameter.shape:
-                actual_shape = None if not isinstance(moment, torch.Tensor) else tuple(moment.shape)
-                raise ValueError(
-                    f"AdamW state[{parameter_id}] {moment_name} shape must be "
-                    f"{tuple(parameter.shape)}, got {actual_shape}"
-                )
-            if moment.dtype != parameter.dtype:
-                raise ValueError(
-                    f"AdamW state[{parameter_id}] {moment_name} dtype must be "
-                    f"{parameter.dtype}, got {moment.dtype}"
-                )
-
-
-def _validate_scheduler_state(scheduler, state, *, next_epoch: int, adam_state) -> None:
-    expected = scheduler.state_dict()
-    if not isinstance(state, Mapping) or set(state) != set(expected):
-        raise ValueError("scheduler state keys do not match CosineAnnealingLR")
-    for key in ("T_max", "eta_min", "base_lrs", "verbose"):
-        if type(state[key]) is not type(expected[key]) or state[key] != expected[key]:
-            raise ValueError(f"scheduler state {key!r} does not match the configured scheduler")
-    if type(state["last_epoch"]) is not int or state["last_epoch"] != next_epoch:
-        raise ValueError("scheduler state last_epoch must equal next_epoch")
-    if type(state["_step_count"]) is not int or state["_step_count"] != next_epoch + 1:
-        raise ValueError("scheduler state _step_count must equal next_epoch + 1")
-    if type(state["_get_lr_called_within_step"]) is not bool:
-        raise ValueError("scheduler state _get_lr_called_within_step must be boolean")
-    last_lrs = state["_last_lr"]
-    if (
-        not isinstance(last_lrs, list)
-        or len(last_lrs) != len(adam_state["param_groups"])
-        or any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in last_lrs)
-    ):
-        raise ValueError("scheduler state _last_lr must contain one finite value per param group")
-    for group_index, (last_lr, group) in enumerate(
-        zip(last_lrs, adam_state["param_groups"], strict=True)
-    ):
-        if group["lr"] != last_lr:
-            raise ValueError(
-                f"scheduler state _last_lr[{group_index}] must match AdamW param-group lr"
-            )
-
-
-def _validate_checkpoint_components(
-    checkpoint,
-    *,
-    fingerprint,
-    config,
-    model,
-    adam_optimizer,
-    scheduler,
-    ising_optimizer,
-    ema_model,
-    train_loader,
-) -> int:
-    next_epoch = _validate_checkpoint_header(checkpoint, fingerprint, config.epochs)
-    _validate_model_state(model, checkpoint["model_state_dict"], name="model")
-    _validate_model_state(model, checkpoint["best_model_state_dict"], name="best model")
-    _validate_adam_state(adam_optimizer, checkpoint["adam_state_dict"], next_epoch=next_epoch)
-    _validate_scheduler_state(
-        scheduler,
-        checkpoint["scheduler_state_dict"],
-        next_epoch=next_epoch,
-        adam_state=checkpoint["adam_state_dict"],
-    )
-    saved_ising_state = checkpoint["ising_state_dict"]
-    if (ising_optimizer is None) != (saved_ising_state is None):
-        raise ValueError("Resume checkpoint Ising optimizer presence does not match mode")
-    if ising_optimizer is not None:
-        ising_optimizer.validate_state_dict(saved_ising_state)
-    saved_ema_state = checkpoint["ema_state_dict"]
-    if (ema_model is None) != (saved_ema_state is None):
-        raise ValueError("Resume checkpoint EMA presence does not match configuration")
-    if ema_model is not None:
-        _validate_model_state(ema_model, saved_ema_state, name="EMA")
-    validate_dataloader_state(train_loader, checkpoint["dataloader_state"])
-    validate_rng_state(checkpoint["rng_state"])
-    return next_epoch
-
-
-def _checkpoint_payload(
-    *,
-    config: TrainConfig,
-    fingerprint: dict,
-    next_epoch: int,
-    model,
-    best_model_state_dict,
-    best_test_acc: float,
-    adam_optimizer,
-    scheduler,
-    ising_optimizer,
-    ema_model,
-    ema_update_step: int,
-    loss_diagnostic_step_index: int,
-    train_loader,
-    history: list[dict],
-) -> dict:
-    return {
-        "schema_version": 2,
-        "trajectory_fingerprint": fingerprint,
-        "next_epoch": next_epoch,
-        "model_state_dict": model.state_dict(),
-        "best_model_state_dict": best_model_state_dict,
-        "best_test_acc": best_test_acc,
-        "adam_state_dict": adam_optimizer.state_dict(),
-        "scheduler_state_dict": scheduler.state_dict(),
-        "ising_state_dict": None if ising_optimizer is None else ising_optimizer.state_dict(),
-        "ema_state_dict": None if ema_model is None else ema_model.state_dict(),
-        "ema_update_step": ema_update_step,
-        "loss_diagnostic_step_index": loss_diagnostic_step_index,
-        "rng_state": capture_rng_state(),
-        "dataloader_state": capture_dataloader_state(train_loader),
-        "history": history,
-        "config": asdict(config),
-        "dataset": config.dataset,
-        "mode": config.mode,
-    }
-
-
-def _best_evaluation_artifact(
-    *,
-    config: TrainConfig,
-    best_model_state_dict,
-    best_test_acc: float,
-) -> dict:
-    return {
-        "artifact_type": _EVALUATION_ARTIFACT_TYPE,
-        "schema_version": _EVALUATION_ARTIFACT_SCHEMA_VERSION,
-        "model_state_dict": best_model_state_dict,
-        "dataset": config.dataset,
-        "mode": config.mode,
-        "config": asdict(config),
-        "best_test_acc": best_test_acc,
-    }
 
 
 def run_training(
@@ -1096,6 +853,11 @@ def run_training(
         ising_accumulator_bits=config.ising_accumulator_bits,
         ising_accumulator_mu=config.ising_accumulator_mu,
         ising_accumulator_deadzone=config.ising_accumulator_deadzone,
+        ising_residual_scale_mode=config.ising_residual_scale_mode,
+        ising_residual_alpha=config.ising_residual_alpha,
+        ising_accumulator_scale_mode=config.ising_accumulator_scale_mode,
+        ising_fixed_spin_pins=config.ising_fixed_spin_pins,
+        ising_h_clip_ratio=config.ising_h_clip_ratio,
         compute_profile_scale_mode=config.compute_profile_scale_mode,
         weight_decay=config.weight_decay,
     )
@@ -1176,6 +938,18 @@ def run_training(
         f"requested_dynamic={config.compile_dynamic}"
     )
     if config.mode == "ising":
+        force_scale_formula = {
+            "theoretical_bound": "1/fan_in",
+            "sqrt_fan_in": "1/sqrt(fan_in)",
+            "ema_force_rms": "1/ema_force_rms",
+            "batch_rms": "1/batch_force_rms",
+            "none": "1.0",
+        }.get(config.ising_force_scale_mode, str(config.ising_force_scale_mode))
+        accumulator_formula = (
+            "H_total-H=-gamma*residual_rms*W_old-mu*eta_factor*J_diag*A/7"
+            if config.ising_accumulator_scale_mode == "curvature_aligned"
+            else "H_total-H=-gamma*residual_rms*W_old-mu*residual_rms*A/7"
+        )
         _log(
             "Ising solver: "
             "type=pbit "
@@ -1197,7 +971,7 @@ def run_training(
             f"stage_wise={config.ising_stage_wise} "
             f"ising_update_frequency={'every_batch' if not config.ising_step_interval or config.ising_step_interval <= 1 else 'interval'} "
             f"force_scale_mode={config.ising_force_scale_mode} "
-            "force_scale_formula=1/fan_in "
+            f"force_scale_formula={force_scale_formula} "
             f"diagnostics={config.ising_diagnostics} "
             f"diagnostics_interval={config.ising_diagnostics_interval} "
             f"int_mac_diagnostics={config.ising_int_mac_diagnostics} "
@@ -1206,10 +980,16 @@ def run_training(
             f"int_mac_beta_multiplier={config.ising_int_mac_beta_multiplier} "
             f"coupling_quant={config.ising_coupling_quant_method}/"
             f"{config.ising_coupling_quant_bits}bit "
+            f"fixed_spin_pins={config.ising_fixed_spin_pins} "
+            f"h_clip_ratio={config.ising_h_clip_ratio} "
+            f"residual_scale_mode={config.ising_residual_scale_mode} "
+            f"residual_alpha={config.ising_residual_alpha} "
             f"accumulator_bits={config.ising_accumulator_bits} "
             f"accumulator_mu={config.ising_accumulator_mu} "
             f"accumulator_deadzone={config.ising_accumulator_deadzone} "
-            "accumulator_formula=H_total-H=-gamma*residual_rms*W_old-mu*residual_rms*A/7 "
+            f"accumulator_scale_mode={config.ising_accumulator_scale_mode} "
+            f"accumulator_formula={accumulator_formula} "
+            f"freeze_binary_control={config.ising_freeze_binary_control} "
             f"loss_diagnostics={config.ising_loss_diagnostics} "
             f"loss_diagnostics_interval={config.ising_loss_diagnostics_interval} "
             f"compute_profile={config.compute_profile} "
@@ -1249,7 +1029,9 @@ def run_training(
         config.status_path,
     )
 
+    ran_any_epoch = False
     for epoch in range(start_epoch, config.epochs):
+        ran_any_epoch = True
         epoch_start = time.perf_counter()
         current_ising_beta_init = _update_ising_beta_schedule(ising_optimizer, config, epoch)
         if ising_optimizer is not None and hasattr(ising_optimizer, "reset_diagnostics"):
@@ -1259,8 +1041,8 @@ def run_training(
         model.train()
         if forward_model is not model and hasattr(forward_model, "train"):
             forward_model.train()
-        total_loss = 0.0
-        correct = 0
+        running_loss = torch.zeros((), dtype=torch.float64, device=device)
+        running_correct = torch.zeros((), dtype=torch.long, device=device)
         total = 0
         processed_batches = 0
         ising_step_count = 0
@@ -1283,8 +1065,8 @@ def run_training(
         )
 
         for batch_index, (data, target) in enumerate(progress):
-            data = data.to(device)
-            target = target.to(device)
+            data = data.to(device, non_blocking=True)
+            target = target.to(device, non_blocking=True)
             if pending_loss_snapshot is not None:
                 new_loss = isolated_loss(model, criterion, data, target)
                 apply_snapshot(model, pending_loss_snapshot, use_old=True)
@@ -1294,7 +1076,7 @@ def run_training(
                     apply_snapshot(model, pending_loss_snapshot, use_old=False)
                 loss_delta_tracker.add_next(new_loss - old_loss)
                 pending_loss_snapshot = None
-            adam_optimizer.zero_grad()
+            adam_optimizer.zero_grad(set_to_none=True)
 
             if compute_profiler is not None:
                 compute_profiler.begin_batch(batch_index)
@@ -1318,8 +1100,8 @@ def run_training(
                         "strict compile mode forbids eager fallback."
                     )
 
-            predictions = output.argmax(dim=1, keepdim=True)
-            correct += predictions.eq(target.view_as(predictions)).sum().item()
+            predictions = output.detach().argmax(dim=1)
+            running_correct += predictions.eq(target).sum()
             total += target.size(0)
 
             adam_token = phase_timer.start("adam")
@@ -1327,6 +1109,7 @@ def run_training(
             phase_timer.stop(adam_token)
             should_step_ising = (
                 ising_optimizer is not None
+                and not config.ising_freeze_binary_control
                 and (
                     config.ising_step_interval is None
                     or config.ising_step_interval <= 1
@@ -1360,16 +1143,19 @@ def run_training(
                     loss_delta_tracker.add_current(post_ising_loss - pre_ising_loss)
                     if changed_snapshot is not None:
                         pending_loss_snapshot = changed_snapshot
+            elif ising_optimizer is not None:
+                ising_optimizer.record.clear()
             ema_update_step += 1
             _update_ema_model(ema_model, model, _compute_ema_decay(config.ema_decay, ema_update_step))
 
-            total_loss += loss.item()
+            running_loss += loss.detach().double()
             processed_batches += 1
-            progress.set_postfix(
-                LR=f"{current_lr:.5f}",
-                Loss=f"{total_loss / max(processed_batches, 1):.4f}",
-                Acc=f"{100.0 * correct / total:.2f}%",
-            )
+            if not progress.disable:
+                progress.set_postfix(
+                    LR=f"{current_lr:.5f}",
+                    Loss=f"{running_loss.item() / max(processed_batches, 1):.4f}",
+                    Acc=f"{100.0 * running_correct.item() / total:.2f}%",
+                )
 
         assert pending_loss_snapshot is None
         scheduler.step()
@@ -1386,7 +1172,7 @@ def run_training(
         backward_total_sec = phase_totals.get("backward", 0.0)
         adam_step_total_sec = phase_totals.get("adam", 0.0)
         ising_step_total_sec = phase_totals.get("ising", 0.0)
-        avg_loss = total_loss / max(processed_batches, 1)
+        avg_loss = float(running_loss.item()) / max(processed_batches, 1)
         raw_test_acc = evaluate_model(forward_model, test_loader, device, max_batches=config.max_test_batches)
         ema_test_acc = (
             evaluate_model(ema_model, test_loader, device, max_batches=config.max_test_batches)
@@ -1507,7 +1293,7 @@ def run_training(
             history=history,
         )
         _save_checkpoint(checkpoint_payload, checkpoint_path)
-        _save_checkpoint(checkpoint_payload, latest_checkpoint_path)
+        atomic_copy_file(checkpoint_path, latest_checkpoint_path)
         if is_new_best:
             _save_checkpoint(
                 _best_evaluation_artifact(
@@ -1546,30 +1332,32 @@ def run_training(
     }
     _save_history(history, history_path)
     _save_status(completed_status, config.status_path)
-    completed_checkpoint = _checkpoint_payload(
-        config=config,
-        fingerprint=fingerprint,
-        next_epoch=config.epochs,
-        model=model,
-        best_model_state_dict=best_model_state_dict,
-        best_test_acc=best_test_acc,
-        adam_optimizer=adam_optimizer,
-        scheduler=scheduler,
-        ising_optimizer=ising_optimizer,
-        ema_model=ema_model,
-        ema_update_step=ema_update_step,
-        loss_diagnostic_step_index=loss_diagnostic_step_index,
-        train_loader=train_loader,
-        history=history,
-    )
-    best_checkpoint = _best_evaluation_artifact(
-        config=config,
-        best_model_state_dict=best_model_state_dict,
-        best_test_acc=best_test_acc,
-    )
-    _save_checkpoint(completed_checkpoint, checkpoint_path)
-    _save_checkpoint(completed_checkpoint, latest_checkpoint_path)
-    _save_checkpoint(best_checkpoint, best_checkpoint_path)
+    if not ran_any_epoch or not Path(checkpoint_path).exists():
+        completed_checkpoint = _checkpoint_payload(
+            config=config,
+            fingerprint=fingerprint,
+            next_epoch=config.epochs,
+            model=model,
+            best_model_state_dict=best_model_state_dict,
+            best_test_acc=best_test_acc,
+            adam_optimizer=adam_optimizer,
+            scheduler=scheduler,
+            ising_optimizer=ising_optimizer,
+            ema_model=ema_model,
+            ema_update_step=ema_update_step,
+            loss_diagnostic_step_index=loss_diagnostic_step_index,
+            train_loader=train_loader,
+            history=history,
+        )
+        _save_checkpoint(completed_checkpoint, checkpoint_path)
+        atomic_copy_file(checkpoint_path, latest_checkpoint_path)
+    if not Path(best_checkpoint_path).exists():
+        best_checkpoint = _best_evaluation_artifact(
+            config=config,
+            best_model_state_dict=best_model_state_dict,
+            best_test_acc=best_test_acc,
+        )
+        _save_checkpoint(best_checkpoint, best_checkpoint_path)
     _log(f"History saved to {history_path}")
     _log(f"Checkpoint saved to {checkpoint_path}")
     _log(f"Latest checkpoint updated at {latest_checkpoint_path}")
