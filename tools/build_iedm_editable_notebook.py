@@ -376,8 +376,8 @@ axes = axes.ravel()
 for axis in axes:
     ig.square_axis_box(axis)
 draw_fig2d(axes[0], epoch50_curves, "(a)")
-draw_fig2a(axes[1], fig2_summary, "(b)")
-draw_fig2b(axes[2], e20, "(c)", add_legend=True)
+draw_fig2b(axes[2], e20, "(b)", add_legend=True)
+draw_fig2a(axes[1], fig2_summary, "(c)")
 draw_fig2c(axes[3], e20, "(d)")
 apply_adjust(fig, "fig2_full_adjust")
 export_fig(fig, "fig2_quantization_accuracy_window_notebook")
@@ -563,8 +563,8 @@ def build_cells() -> list[dict]:
 
     cells += [md("## Fig.2 Quantization Accuracy Window")]
     cells += panel_cell("Fig.2a Classic vs Quantized Ising", src(panels.draw_fig2d), "fig, ax = plt.subplots(figsize=size('fig2a_panel'))\ndraw_fig2d(ax, epoch50_curves, '(a)')\nshow_fig(fig)", "fig2a_bs1024_epoch100_accuracy_panel")
-    cells += panel_cell("Fig.2b Precision window", src(panels.draw_fig2a), "fig, ax = plt.subplots(figsize=size('fig2_panel'))\ndraw_fig2a(ax, fig2_summary, '(b)')\nshow_fig(fig)", "fig2b_precision_window_panel")
-    cells += panel_cell("Fig.2c Error vs accuracy", src(panels.draw_fig2b), "fig, ax = plt.subplots(figsize=size('fig2_panel'))\ndraw_fig2b(ax, e20, '(c)', add_legend=True)\nshow_fig(fig)", "fig2c_error_vs_accuracy_panel")
+    cells += panel_cell("Fig.2b Error vs accuracy", src(panels.draw_fig2b), "fig, ax = plt.subplots(figsize=size('fig2_panel'))\ndraw_fig2b(ax, e20, '(b)', add_legend=True)\nshow_fig(fig)", "fig2b_error_vs_accuracy_panel")
+    cells += panel_cell("Fig.2c Precision window", src(panels.draw_fig2a), "fig, ax = plt.subplots(figsize=size('fig2_panel'))\ndraw_fig2a(ax, fig2_summary, '(c)')\nshow_fig(fig)", "fig2c_precision_window_panel")
     cells += panel_cell("Fig.2d Target ablation", src(panels.draw_fig2c), "fig, ax = plt.subplots(figsize=size('fig2_panel'))\ndraw_fig2c(ax, e20, '(d)')\nshow_fig(fig)", "fig2d_target_ablation_panel")
     cells += [md("### Fig.2 full composite"), code(fig2_full)]
     cells += [md("### Fig.2a standalone"), code(fig2d_full)]
@@ -724,8 +724,8 @@ def export_static_panel_figures() -> None:
         ("fig1e_weight_evolution_evidence_map_panel", FIGURE_SIZES["fig1e_panel"], lambda ax: panels.draw_fig1e(ax)),
         ("fig2a_bs1024_epoch100_accuracy_panel", FIGURE_SIZES["fig2a_panel"], lambda ax: panels.draw_fig2d(ax, epoch50_curves, "(a)")),
         ("fig2a_bs1024_epoch100_accuracy_no_classic_panel", FIGURE_SIZES["fig2a_panel"], lambda ax: panels.draw_fig2d(ax, epoch50_curves, "(a)", include_classic=False)),
-        ("fig2b_precision_window_panel", FIGURE_SIZES["fig2_panel"], lambda ax: panels.draw_fig2a(ax, fig2_summary, "(b)")),
-        ("fig2c_error_vs_accuracy_panel", FIGURE_SIZES["fig2_panel"], lambda ax: panels.draw_fig2b(ax, e20, "(c)", add_legend=True)),
+        ("fig2b_error_vs_accuracy_panel", FIGURE_SIZES["fig2_panel"], lambda ax: panels.draw_fig2b(ax, e20, "(b)", add_legend=True)),
+        ("fig2c_precision_window_panel", FIGURE_SIZES["fig2_panel"], lambda ax: panels.draw_fig2a(ax, fig2_summary, "(c)")),
         ("fig2d_target_ablation_panel", FIGURE_SIZES["fig2_panel"], lambda ax: panels.draw_fig2c(ax, e20, "(d)")),
         ("fig3a_int_force_range_panel", FIGURE_SIZES["fig3a_panel"], lambda ax: panels.draw_fig3a(ax, int_mac)),
         ("fig4a_int8_high_beta_heatmap_panel", FIGURE_SIZES["fig4a_panel"], lambda ax: panels.draw_fig4a(ax, high_beta)),

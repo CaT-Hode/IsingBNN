@@ -43,7 +43,7 @@ def draw_fig1e(ax: plt.Axes, label: str = "(e)") -> None:
     ig.draw_fig1e_overview(ax, label)
 
 
-def draw_fig2a(ax: plt.Axes, fig2_summary: pd.DataFrame, label: str = "(a)") -> None:
+def draw_fig2a(ax: plt.Axes, fig2_summary: pd.DataFrame, label: str = "(c)") -> None:
     ig.add_panel_label(ax, label)
     colors = [
         TOKENS["neutral"] if "Classic" in x else COLORS["blue"] if "FP32" in x else COLORS["orange"]
@@ -62,7 +62,7 @@ def draw_fig2a(ax: plt.Axes, fig2_summary: pd.DataFrame, label: str = "(a)") -> 
     ax.axhline(ref, ls="--", lw=1, c=COLORS["blue"])
     ax.set_ylabel("Final test accuracy (%)")
     ax.set_xlabel("")
-    ax.set_title("J/H precision window")
+    ax.set_title(r"$J_{aug}$ precision window")
     ax.set_ylim(95.0, 100.0)
     ax.tick_params(axis="x", rotation=0)
     ig.style_axis(ax)
@@ -102,7 +102,7 @@ def draw_fig2b(ax: plt.Axes, e20: pd.DataFrame, label: str = "(b)", *, add_legen
     ]
     shape_handles = [
         Line2D([0], [0], marker=marker, color="none", markerfacecolor="white", markeredgecolor=TOKENS["ink"], label=label, markersize=5.0)
-        for label, marker in [("J+H", "o"), ("H only", "X"), ("J only", "s")]
+        for label, marker in [(r"$J_{aug}$", "o"), ("H-only", "X"), ("J-only", "s")]
     ]
     if add_legend:
         color_legend = ax.legend(
@@ -129,7 +129,7 @@ def draw_fig2b(ax: plt.Axes, e20: pd.DataFrame, label: str = "(b)", *, add_legen
     return [*handles, *shape_handles]
 
 
-def draw_fig2c(ax: plt.Axes, e20: pd.DataFrame, label: str = "(c)") -> None:
+def draw_fig2c(ax: plt.Axes, e20: pd.DataFrame, label: str = "(d)") -> None:
     ig.add_panel_label(ax, label)
     target = e20[
         (
@@ -164,7 +164,7 @@ def draw_fig2c(ax: plt.Axes, e20: pd.DataFrame, label: str = "(c)") -> None:
         edgecolor=TOKENS["neutral_dark"],
         linewidth=0.6,
     )
-    target_label_map = {"H_only": "H only", "both": "J+H", "J_only": "J only"}
+    target_label_map = {"H_only": "H-only", "both": r"$J_{aug}$", "J_only": "J-only"}
     ticks = ax.get_xticks()
     ticklabels = [target_label_map.get(label.get_text(), label.get_text()) for label in ax.get_xticklabels()]
     ax.set_xticks(ticks)

@@ -22,11 +22,14 @@ data/
 # Local agent and isolated-worktree state
 .agents/
 .codex/
+.superpowers/
 .worktrees/
 
 # Generated manuscript and rendering artifacts
 _iedm_*_render/
 *.docx
+deliverables/
 docs.zip
 scratch/
+tmp/
 tmp_pdf_text.txt

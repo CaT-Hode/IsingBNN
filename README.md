@@ -1,29 +1,38 @@
-# TrainingAccelerate
+# IsingBNN (TrainingAccelerate)
 
 [![Python](https://img.shields.io/badge/Python-3.13%2B-blue)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.6%2B_CUDA12.4-red)](https://pytorch.org/)
 [![uv](https://img.shields.io/badge/managed_by-uv-purple)](https://github.com/astral-sh/uv)
 
-面向硬件对齐 p-bit 退火阵列的二值神经网络（BNN）混合训练框架。连续参数（INT8 Stem、FP32 Head、Shortcut、BN、RSign、RPReLU 及二值层可学习缩放 `scale`）由 `AdamW` 更新；二值层 `±1` 权重采用直接二值更新，经每通道 EMA-RMS 局部目标、分块正规方程、残差缩放 Hamming 信任域、可选 4-bit 持久累加器、完整固定自旋增广矩阵 `J_aug` 单次对称 INT8 量化及低-sweep 并行概率 pSA 求解器直接更新。
+面向硬件对齐 p-bit 退火阵列的二值神经网络（BNN）混合训练框架。连续参数（INT8 Stem、FP32 Head、Shortcut、BN、RSign、RPReLU、BNext Info-RCP 及二值层可学习缩放 `scale`）由 `AdamW` 更新；二值层 `±1` 权重采用直接二值更新，经每通道 EMA-RMS 局部目标、曲率对齐残差与 4-bit 持久 BOP 累加器、多固定自旋列（$m$-pin）完整增广矩阵 `J_aug` 单标度对称 INT8 量化，以及零复制因子化 cuBLAS GEMM pSA 求解器直接更新。
 
 > 运行过程中生成的 history、checkpoint、图像和日志统一落到 `outputs/`，属于运行时产物，不纳入长期代码版本控制。
 
 ## 项目结构
 
 ```text
-TrainingAccelerate/
+IsingBNN/
 ├── configs/                 # 经正式实验与消融验证的标准化 TOML 配方
-│   ├── train_mnist_ising.toml
-│   ├── train_cifar_bnext_ising_v2.toml
-│   ├── train_cifar_shallow_wide_ising_v2.toml
-│   ├── train_cifar_shallow_wide_ising.toml
+│   ├── train_cifar_bnext_ising_v2.toml          # CIFAR-10 BNext v2 主力整矩阵 16-pin INT8 配方
+│   ├── train_cifar_shallow_wide_ising_v2.toml   # CIFAR-10 Shallow-Wide v2 整矩阵 16-pin INT8 配方
+│   ├── train_mnist_ising.toml                   # MNIST 标准部署配方
+│   ├── train_cifar_shallow_wide_ising.toml      # Phase 3 历史基线（4-bit acc）
 │   ├── train_cifar_shallow_wide_ising_stable.toml
 │   └── train_cifar_bresnet20_ising.toml
-├── docs/                    # 理论推导、正式实验报告与项目交接文档
+├── docs/                    # 理论推导、正式实验报告、论文草稿（docs/manuscript/）与项目交接
 ├── models/                  # BNN 层与网络（MNISTTinyCNN / BResNet20 / CIFARShallowWideBNN / CIFARShallowWideBNext）
-├── solver/                  # 共享 J_0 因子化整矩阵量化、cuBLAS GEMM pSA、诊断记录器与局部 Ising 优化器
-├── tools/                   # 现役实验编排器、绘图与分析脚本（旧协议脚本归档于 tools/legacy/）
-├── tests/                   # 全量单元测试与回归套件
+├── solver/                  # 零复制因子化 J_aug 量化、cuBLAS GEMM pSA、诊断记录器与局部 Ising 优化器
+├── tools/                   # 实验编排器与全套论文/诊断绘图脚本（旧协议脚本归档于 tools/legacy/）
+│   ├── plotting.py                      # 通用训练历史对比曲线（main.py plot）
+│   ├── plot_phase_b_results.py          # Phase B 消融总览与长程收敛动力学绘图
+│   ├── plot_real_jaug_heatmap.py        # 真实 J_aug 矩阵热力图与 INT8 量化可视化
+│   ├── iedm_algorithm_figures.py        # IEDM 主图与算法/硬件全套图表生成
+│   ├── iedm_editable_panels.py          # 模块化可编辑子图绘制面板
+│   ├── iedm_recent_evidence_figures.py  # Shallow-Wide vs Legacy 证据链图表
+│   ├── build_iedm_editable_notebook.py  # 生成可交互调参的 IEDM_Figures_Editable.ipynb
+│   ├── ising_phase_b_ablation.py        # Phase B 消融与收敛实验编排器
+│   └── ...                              # 历史正式实验编排器与显存分析工具
+├── tests/                   # 全量单元测试与回归套件（297 tests）
 ├── data_pipeline.py         # 数据集与确定性 DataLoader 构建
 ├── training.py              # 训练、评估、checkpoint 与可选 torch.compile 主循环
 ├── training_state.py        # schema-v2 事务性精确续训、完整 RNG 状态与轨迹指纹
@@ -34,7 +43,7 @@ TrainingAccelerate/
 
 ## 推荐训练配方（最有效主线）
 
-所有推荐配方均满足统一硬件契约：直接 `±1` 二值更新、完整 `J_aug` 单次对称 INT8 量化（`int_sym_augmented`, 8-bit）、A2 每通道 EMA-RMS（`floor=1e-8`, `step_rms_max=0.25`）、Residual-scaled Hamming（`gamma=0.1`）、`stage_wise=true` 分阶段轮换、以及 4-sweep 并行概率 pSA（无 Metropolis）。
+所有推荐配方均满足统一硬件契约：直接 `±1` 二值更新、完整 `J_aug` 单标度对称 INT8 量化（`int_sym_augmented`, 8-bit）、每通道 EMA-RMS 局部目标、残差缩放 Hamming 信任域、`stage_wise=true` 分阶段轮换及并行概率 pSA 求解器（无 Metropolis）。
 
 | 配置文件 | 数据集 / 模型 | 协议版本 | 参考表现 | 适用场景 |
 |---|---|---|---|---|
@@ -62,14 +71,14 @@ uv run trainingaccelerate --help
 命令行显式传入的参数会覆盖 TOML 配置文件中的对应字段（例如缩短 `--epochs` 做烟测或固定 `--seed`）：
 
 ```bash
-# MNIST 推荐配方
+# CIFAR-10 BNext v2 主力整矩阵 16-pin INT8 配方
+uv run python main.py train --config configs/train_cifar_bnext_ising_v2.toml --seed 2026
+
+# CIFAR-10 Shallow-Wide v2 整矩阵 16-pin INT8 配方
+uv run python main.py train --config configs/train_cifar_shallow_wide_ising_v2.toml --seed 2026
+
+# MNIST 标准部署配方
 uv run python main.py train --config configs/train_mnist_ising.toml --seed 2026
-
-# CIFAR-10 Shallow-Wide（最高终态 INT8 + 4-bit 累加器）
-uv run python main.py train --config configs/train_cifar_shallow_wide_ising.toml --seed 2026
-
-# CIFAR-10 Shallow-Wide（高 AUC / 低 late-drop 稳健对照）
-uv run python main.py train --config configs/train_cifar_shallow_wide_ising_stable.toml --seed 2026
 ```
 
 ### 按实验目录训练与默认输出
@@ -88,28 +97,42 @@ uv run python main.py train --config configs/train_cifar_shallow_wide_ising_stab
 
 ```bash
 uv run python main.py train \
-  --config configs/train_cifar_shallow_wide_ising.toml \
+  --config configs/train_cifar_bnext_ising_v2.toml \
   --epochs 50 \
   --seed 2026 \
   --resume_from outputs/checkpoints/cifar10_ising_latest.pt
 ```
 
-### 评估、绘图与现役实验编排器
+### 评估、全套绘图脚本与现役实验编排器
 
 ```bash
 # 评估 checkpoint
-uv run python main.py test --checkpoint_path outputs/checkpoints/mnist_ising_best.pt
+uv run python main.py test --checkpoint_path outputs/checkpoints/cifar10_ising_best.pt
 
-# 绘制对比曲线
+# 1) 通用训练曲线对比
 uv run python main.py plot \
-  --files outputs/history/ising_20.json outputs/history/classic_20.json \
-  --labels "Ising-Hybrid" "Classical-STE" \
+  --files outputs/history/ising_50.json outputs/history/classic_50.json \
+  --labels "Ising-INT8" "Classical-STE" \
   --output outputs/plots/comparison_plot.png
 
-# 轻量低-sweep 烟测调参（正式选参请使用多种子 20-50 epoch 编排器）
-uv run python main.py tune --output outputs/tuning/tuning_results.json
+# 2) Phase B 消融总览与长程收敛动力学绘图
+uv run python -m tools.plot_phase_b_results ablation \
+  --results_dir outputs/ising_phase_b_ablation \
+  --out_dir outputs/plots/phase_b_ablation
 
-# 正式多种子配对实验与 Phase B 消融编排器
+uv run python -m tools.plot_phase_b_results convergence \
+  --run "BNext Classic=outputs/runs/classic/history.json" \
+  --run "BNext INT8 v2=outputs/runs/ising_v2/history.json" \
+  --out_dir outputs/plots/convergence
+
+# 3) 论文全套图表与热力图脚本
+uv run python -m tools.plot_real_jaug_heatmap --help
+uv run python -m tools.iedm_algorithm_figures --help
+uv run python -m tools.iedm_recent_evidence_figures
+uv run python -m tools.build_iedm_editable_notebook
+
+# 4) 轻量调参与正式实验编排器
+uv run python main.py tune --output outputs/tuning/tuning_results.json
 uv run python -m tools.ising_phase_b_ablation --help
 uv run python -m tools.modernized_ising_comparison --help
 uv run python -m tools.ising_accuracy_a2_experiments --help

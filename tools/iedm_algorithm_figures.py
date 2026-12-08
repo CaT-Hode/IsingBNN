@@ -1781,7 +1781,7 @@ def fig2_quant_accuracy_window(quant: pd.DataFrame, fig_dir: Path) -> None:
     draw_epoch50_accuracy_panel(ax, curves, "(a)")
 
     ax = axes[1]
-    add_panel_label(ax, "(b)")
+    add_panel_label(ax, "(c)")
     colors = [
         TOKENS["neutral"]
         if "Classic" in x
@@ -1802,7 +1802,7 @@ def fig2_quant_accuracy_window(quant: pd.DataFrame, fig_dir: Path) -> None:
     ax.axhline(summary.loc[summary["plot_label"].eq("Ising FP32 J/H"), "final_test_acc"].max(), ls="--", lw=1, c=COLORS["blue"])
     ax.set_ylabel("Final test accuracy (%)")
     ax.set_xlabel("")
-    ax.set_title("J/H precision window")
+    ax.set_title(r"$J_{aug}$ precision window")
     ax.set_ylim(95.0, 100.0)
     ax.tick_params(axis="x", rotation=0)
     style_axis(ax)
@@ -1810,7 +1810,7 @@ def fig2_quant_accuracy_window(quant: pd.DataFrame, fig_dir: Path) -> None:
         ax.text(p.get_x() + p.get_width() / 2, p.get_height() + 0.02, f"{p.get_height():.2f}", ha="center", va="bottom", fontsize=6)
 
     ax = axes[2]
-    add_panel_label(ax, "(c)")
+    add_panel_label(ax, "(b)")
     q = e20[(e20["mode"].eq("ising")) & ~e20["ising_coupling_quant_method"].eq("none")].copy()
     q["avg_rel_mse"] = q[["J_relative_mse", "H_relative_mse"]].replace(0.0, np.nan).mean(axis=1)
     q["avg_rel_mse"] = q["avg_rel_mse"].fillna(1e-8)
@@ -1841,7 +1841,7 @@ def fig2_quant_accuracy_window(quant: pd.DataFrame, fig_dir: Path) -> None:
     ]
     shape_handles = [
         Line2D([0], [0], marker=marker, color="none", markerfacecolor="white", markeredgecolor=TOKENS["ink"], label=label, markersize=5.0)
-        for label, marker in [("J+H", "o"), ("H only", "X"), ("J only", "s")]
+        for label, marker in [(r"$J_{aug}$", "o"), ("H-only", "X"), ("J-only", "s")]
     ]
     color_legend = ax.legend(
         handles=color_handles,
@@ -1900,7 +1900,7 @@ def fig2_quant_accuracy_window(quant: pd.DataFrame, fig_dir: Path) -> None:
         edgecolor=TOKENS["neutral_dark"],
         linewidth=0.6,
     )
-    target_label_map = {"H_only": "H only", "both": "J+H", "J_only": "J only"}
+    target_label_map = {"H_only": "H-only", "both": r"$J_{aug}$", "J_only": "J-only"}
     ticks = ax.get_xticks()
     ticklabels = [target_label_map.get(label.get_text(), label.get_text()) for label in ax.get_xticklabels()]
     ax.set_xticks(ticks)
@@ -2387,7 +2387,7 @@ def fig2_3_quant_hardware_composite(
     )
     ref = summary.loc[summary["plot_label"].eq("Ising FP32 J/H"), "final_test_acc"].max()
     ax_precision.axhline(ref, ls="--", lw=0.85, c=COLORS["blue"])
-    ax_precision.set_title("J/h Precision Window")
+    ax_precision.set_title(r"$J_{aug}$ Precision Window")
     ax_precision.set_ylabel("")
     ax_precision.set_xlabel("")
     ax_precision.set_ylim(95.0, 100.0)
@@ -2435,7 +2435,7 @@ def fig2_3_quant_hardware_composite(
     ]
     shape_handles = [
         Line2D([0], [0], marker=marker, color="none", markerfacecolor="white", markeredgecolor=TOKENS["ink"], label=label, markersize=4.7)
-        for label, marker in [("J+H", "o"), ("H only", "X"), ("J only", "s")]
+        for label, marker in [(r"$J_{aug}$", "o"), ("H-only", "X"), ("J-only", "s")]
     ]
     legend_a = ax_error.legend(
         handles=color_handles,
@@ -2500,7 +2500,7 @@ def fig2_3_quant_hardware_composite(
         edgecolor=TOKENS["axis"],
         linewidth=0.60,
     )
-    target_label_map = {"H_only": "H only", "both": "J+H", "J_only": "J only"}
+    target_label_map = {"H_only": "H-only", "both": r"$J_{aug}$", "J_only": "J-only"}
     ax_ablation.set_xticks(ax_ablation.get_xticks())
     ax_ablation.set_xticklabels([target_label_map.get(t.get_text(), t.get_text()) for t in ax_ablation.get_xticklabels()])
     ax_ablation.set_xlabel("Target")
@@ -2611,8 +2611,8 @@ def fig2_3_quant_hardware_composite(
     right_anchor_x = ax_force.get_position().x0
     fig23_labels = [
         ("(a)", left_anchor_x, _title_bbox_in_figure(fig, ax_curve)),
-        ("(b)", mid_anchor_x, _title_bbox_in_figure(fig, ax_precision)),
-        ("(c)", left_anchor_x, _title_bbox_in_figure(fig, ax_error)),
+        ("(c)", mid_anchor_x, _title_bbox_in_figure(fig, ax_precision)),
+        ("(b)", left_anchor_x, _title_bbox_in_figure(fig, ax_error)),
         ("(d)", mid_anchor_x, _title_bbox_in_figure(fig, ax_ablation)),
         ("(e)", right_anchor_x, _title_bbox_in_figure(fig, ax_force)),
         (
@@ -5438,7 +5438,7 @@ def _draw_fig23_precision_window_split(ax: plt.Axes, summary: pd.DataFrame) -> N
     )
     ref = summary.loc[summary["plot_label"].eq("Ising FP32 J/H"), "final_test_acc"].max()
     ax.axhline(ref, ls="--", lw=0.85, c=COLORS["blue"])
-    ax.set_title("J/h Precision Window")
+    ax.set_title(r"$J_{aug}$ Precision Window")
     ax.set_ylabel("")
     ax.set_xlabel("")
     ax.set_ylim(95.0, 100.0)
@@ -5489,7 +5489,7 @@ def _draw_fig23_error_accuracy_split(ax: plt.Axes, e20: pd.DataFrame) -> None:
     ]
     shape_handles = [
         Line2D([0], [0], marker=marker, color="none", markerfacecolor="white", markeredgecolor=TOKENS["ink"], label=label, markersize=4.7)
-        for label, marker in [("J+H", "o"), ("H only", "X"), ("J only", "s")]
+        for label, marker in [(r"$J_{aug}$", "o"), ("H-only", "X"), ("J-only", "s")]
     ]
     legend_a = ax.legend(
         handles=color_handles,
@@ -5557,7 +5557,7 @@ def _draw_fig23_target_ablation_split(ax: plt.Axes, e20: pd.DataFrame) -> None:
         edgecolor=TOKENS["axis"],
         linewidth=0.60,
     )
-    target_label_map = {"H_only": "H only", "both": "J+H", "J_only": "J only"}
+    target_label_map = {"H_only": "H-only", "both": r"$J_{aug}$", "J_only": "J-only"}
     ax.set_xticks(ax.get_xticks())
     ax.set_xticklabels([target_label_map.get(t.get_text(), t.get_text()) for t in ax.get_xticklabels()])
     ax.set_xlabel("Target")
@@ -5701,19 +5701,19 @@ def export_fig2_3_split_panels(
         label="(a)",
     )
     _save_split_variants(
-        render=single_axis_renderer(lambda ax: _draw_fig23_precision_window_split(ax, summary)),
-        root=root,
-        figure_key=figure_key,
-        panel_id="b",
-        title_key="jh_precision_window",
-        label="(b)",
-    )
-    _save_split_variants(
         render=single_axis_renderer(lambda ax: _draw_fig23_error_accuracy_split(ax, e20)),
         root=root,
         figure_key=figure_key,
-        panel_id="c",
+        panel_id="b",
         title_key="error_vs_accuracy",
+        label="(b)",
+    )
+    _save_split_variants(
+        render=single_axis_renderer(lambda ax: _draw_fig23_precision_window_split(ax, summary)),
+        root=root,
+        figure_key=figure_key,
+        panel_id="c",
+        title_key="jaug_precision_window",
         label="(c)",
     )
     _save_split_variants(
