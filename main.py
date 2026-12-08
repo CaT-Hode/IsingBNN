@@ -166,8 +166,10 @@ def build_optimizers(
     ising_residual_scale_mode: str = "none",
     ising_residual_alpha: float = 1.0,
     ising_accumulator_scale_mode: str = "residual_rms",
+    ising_accumulator_eta_floor: float = 0.0,
     ising_fixed_spin_pins: int = 1,
     ising_h_clip_ratio: float | None = None,
+    ising_quant_field_correction: bool = False,
     compute_profile_scale_mode: str = "actual",
     weight_decay: float = 1e-4,
 ):
@@ -209,8 +211,10 @@ def build_optimizers(
             residual_scale_mode=ising_residual_scale_mode,
             residual_alpha=ising_residual_alpha,
             accumulator_scale_mode=ising_accumulator_scale_mode,
+            accumulator_eta_floor=ising_accumulator_eta_floor,
             fixed_spin_pins=ising_fixed_spin_pins,
             h_clip_ratio=ising_h_clip_ratio,
+            quant_field_correction=ising_quant_field_correction,
         )
         return _adamw_excluding(model, iter_binary_weight_parameters(model), lr, weight_decay), ising_optimizer
 
@@ -349,7 +353,7 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
         "--ising_residual_scale_mode",
         type=str,
         default=argparse.SUPPRESS,
-        choices=["none", "curvature_aligned"],
+        choices=["none", "curvature_aligned", "curvature_aligned_diag"],
         help="How the local gradient residual is scaled relative to quadratic curvature J_diag.",
     )
     parser.add_argument("--ising_residual_alpha", type=float, default=argparse.SUPPRESS, help="Curvature-aligned residual field coefficient.")
@@ -360,8 +364,10 @@ def _add_train_arguments(parser: argparse.ArgumentParser) -> None:
         choices=["residual_rms", "curvature_aligned"],
         help="Scaling domain for the 4-bit accumulator field.",
     )
+    parser.add_argument("--ising_accumulator_eta_floor", type=float, default=argparse.SUPPRESS, help="Minimum floor in [0, 1] on accumulator eta annealing factor to avoid late-epoch hard freeze.")
     parser.add_argument("--ising_fixed_spin_pins", type=_positive_int, default=argparse.SUPPRESS, help="Number of fixed +1 spin columns sharing H/(2*m) in whole-J_aug.")
     parser.add_argument("--ising_h_clip_ratio", type=_optional_float, default=argparse.SUPPRESS, help="Optional outlier clamp ratio on H relative to sqrt(N)*J_diag.")
+    parser.add_argument("--ising_quant_field_correction", action="store_true", default=argparse.SUPPRESS, help="Enable quantization-consistent field correction with balanced split-pin INT8 rounding in whole-J_aug.")
     parser.add_argument("--ising_freeze_binary_control", action="store_true", default=argparse.SUPPRESS, help="Keep binary weights frozen at initialization (continuous-only lower-bound control).")
     parser.add_argument("--ising_loss_diagnostics", action="store_true", default=argparse.SUPPRESS, help="Sample isolated current- and next-batch loss deltas for Ising updates.")
     parser.add_argument("--ising_loss_diagnostics_interval", type=_positive_int, default=argparse.SUPPRESS, help="Sample Ising update loss every N actual Ising optimizer steps.")

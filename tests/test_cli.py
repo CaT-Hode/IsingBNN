@@ -544,15 +544,17 @@ def test_recommended_toml_configs_load_and_build_valid_pipelines():
     from main import build_model, build_optimizers
 
     expected_configs = {
-        "train_mnist_ising.toml": ("mnist", "mnist_tiny_cnn", 0, 4, 1, "none"),
-        "train_cifar_shallow_wide_ising.toml": ("cifar10", "cifar_shallow_wide", 4, 4, 1, "none"),
-        "train_cifar_shallow_wide_ising_stable.toml": ("cifar10", "cifar_shallow_wide", 0, 4, 1, "none"),
-        "train_cifar_bresnet20_ising.toml": ("cifar10", "bresnet20", 0, 4, 1, "none"),
-        "train_cifar_shallow_wide_ising_v2.toml": ("cifar10", "cifar_shallow_wide", 4, 10, 16, "curvature_aligned"),
-        "train_cifar_bnext_ising_v2.toml": ("cifar10", "cifar_shallow_wide_bnext", 4, 10, 16, "curvature_aligned"),
+        "train_mnist_ising.toml": ("mnist", "mnist_tiny_cnn", 0, 4, 1, "none", True, False),
+        "train_cifar_shallow_wide_ising.toml": ("cifar10", "cifar_shallow_wide", 4, 4, 1, "none", True, False),
+        "train_cifar_shallow_wide_ising_stable.toml": ("cifar10", "cifar_shallow_wide", 0, 4, 1, "none", True, False),
+        "train_cifar_bresnet20_ising.toml": ("cifar10", "bresnet20", 0, 4, 1, "none", True, False),
+        "train_cifar_shallow_wide_ising_v2.toml": ("cifar10", "cifar_shallow_wide", 4, 10, 16, "curvature_aligned", True, False),
+        "train_cifar_bnext_ising_v2.toml": ("cifar10", "cifar_shallow_wide_bnext", 4, 10, 16, "curvature_aligned", True, False),
+        "train_cifar_bnext_ising_v3_fast.toml": ("cifar10", "cifar_shallow_wide_bnext", 4, 10, 16, "curvature_aligned_diag", True, True),
+        "train_cifar_bnext_ising_v3.toml": ("cifar10", "cifar_shallow_wide_bnext", 4, 10, 16, "curvature_aligned_diag", False, True),
     }
     parser = build_parser()
-    for filename, (dataset, variant, acc_bits, sweeps, pins, res_mode) in expected_configs.items():
+    for filename, (dataset, variant, acc_bits, sweeps, pins, res_mode, stage_wise, qcf) in expected_configs.items():
         config_path = ROOT / "configs" / filename
         assert config_path.exists(), f"Missing recommended config: {filename}"
         args = parser.parse_args(["train", "--config", str(config_path)])
@@ -562,7 +564,7 @@ def test_recommended_toml_configs_load_and_build_valid_pipelines():
         assert config.dataset == dataset
         assert config.model_variant == variant
         assert config.ising_sweeps == sweeps
-        assert config.ising_stage_wise is True
+        assert config.ising_stage_wise is stage_wise
         assert config.ising_gamma == pytest.approx(0.1)
         assert config.ising_target_rms_floor == pytest.approx(1e-8)
         assert config.ising_target_step_rms_max == pytest.approx(0.25)
@@ -571,6 +573,7 @@ def test_recommended_toml_configs_load_and_build_valid_pipelines():
         assert config.ising_accumulator_bits == acc_bits
         assert config.ising_fixed_spin_pins == pins
         assert config.ising_residual_scale_mode == res_mode
+        assert config.ising_quant_field_correction is qcf
 
         model = build_model(config.dataset, torch.device("cpu"), model_variant=config.model_variant)
         adam_opt, ising_opt = build_optimizers(
@@ -598,13 +601,16 @@ def test_recommended_toml_configs_load_and_build_valid_pipelines():
             ising_residual_scale_mode=config.ising_residual_scale_mode,
             ising_residual_alpha=config.ising_residual_alpha,
             ising_accumulator_scale_mode=config.ising_accumulator_scale_mode,
+            ising_accumulator_eta_floor=config.ising_accumulator_eta_floor,
             ising_fixed_spin_pins=config.ising_fixed_spin_pins,
             ising_h_clip_ratio=config.ising_h_clip_ratio,
+            ising_quant_field_correction=config.ising_quant_field_correction,
         )
         assert adam_opt is not None
         assert ising_opt is not None
         assert ising_opt.accumulator_bits == acc_bits
         assert ising_opt.fixed_spin_pins == pins
+        assert ising_opt.quant_field_correction is qcf
 
 
 def test_tuning_components_follow_direct_binary_and_whole_jaug_contract():

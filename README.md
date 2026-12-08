@@ -13,8 +13,10 @@
 ```text
 IsingBNN/
 ├── configs/                 # 经正式实验与消融验证的标准化 TOML 配方
-│   ├── train_cifar_bnext_ising_v2.toml          # CIFAR-10 BNext v2 主力整矩阵 16-pin INT8 配方
-│   ├── train_cifar_shallow_wide_ising_v2.toml   # CIFAR-10 Shallow-Wide v2 整矩阵 16-pin INT8 配方
+│   ├── train_cifar_bnext_ising_v3.toml          # CIFAR-10 BNext v3 旗舰全阶段 QCF 16-pin INT8（50ep 84.87%）
+│   ├── train_cifar_bnext_ising_v3_fast.toml     # CIFAR-10 BNext v3-fast 分阶段 QCF 16-pin INT8（50ep 83.22%）
+│   ├── train_cifar_bnext_ising_v2.toml          # CIFAR-10 BNext v2 16-pin INT8（50ep 82.29%）
+│   ├── train_cifar_shallow_wide_ising_v2.toml   # CIFAR-10 Shallow-Wide v2 16-pin INT8
 │   ├── train_mnist_ising.toml                   # MNIST 标准部署配方
 │   ├── train_cifar_shallow_wide_ising.toml      # Phase 3 历史基线（4-bit acc）
 │   ├── train_cifar_shallow_wide_ising_stable.toml
@@ -30,9 +32,10 @@ IsingBNN/
 │   ├── iedm_editable_panels.py          # 模块化可编辑子图绘制面板
 │   ├── iedm_recent_evidence_figures.py  # Shallow-Wide vs Legacy 证据链图表
 │   ├── build_iedm_editable_notebook.py  # 生成可交互调参的 IEDM_Figures_Editable.ipynb
-│   ├── ising_phase_b_ablation.py        # Phase B 消融与收敛实验编排器
+│   ├── ising_phase_b_ablation.py        # Phase B 消融与 50-epoch 收敛基线编排器
+│   ├── ising_phase_c_math_ablation.py   # Phase C INT8 数学优化与 50-epoch v3 验证编排器
 │   └── ...                              # 历史正式实验编排器与显存分析工具
-├── tests/                   # 全量单元测试与回归套件（297 tests）
+├── tests/                   # 全量单元测试与回归套件（299 tests）
 ├── data_pipeline.py         # 数据集与确定性 DataLoader 构建
 ├── training.py              # 训练、评估、checkpoint 与可选 torch.compile 主循环
 ├── training_state.py        # schema-v2 事务性精确续训、完整 RNG 状态与轨迹指纹
@@ -47,7 +50,9 @@ IsingBNN/
 
 | 配置文件 | 数据集 / 模型 | 协议版本 | 参考表现 | 适用场景 |
 |---|---|---|---|---|
-| [`configs/train_cifar_bnext_ising_v2.toml`](configs/train_cifar_bnext_ising_v2.toml) | CIFAR-10 / `cifar_shallow_wide_bnext` | Phase B v2（曲率对齐 BOP + 16-pin INT8 + `ema_force_rms`） | **15ep 达 76.65%**（vs Classic 81.18%，gap **4.53 pp**；+6.03 pp 超冻结 BNext，11.9s/ep） | **CIFAR-10 新一代主力推荐配方** |
+| [`configs/train_cifar_bnext_ising_v3.toml`](configs/train_cifar_bnext_ising_v3.toml) | CIFAR-10 / `cifar_shallow_wide_bnext` | Phase C v3（全阶段 + QCF 平衡拆分 16-pin INT8 + 逐坐标曲率） | **50ep 达 84.87% / best 85.02%**（vs Classic 85.56%，gap **0.69 pp**，late-drop 0.61 pp） | **CIFAR-10 最高精度整矩阵 INT8 旗舰配方** |
+| [`configs/train_cifar_bnext_ising_v3_fast.toml`](configs/train_cifar_bnext_ising_v3_fast.toml) | CIFAR-10 / `cifar_shallow_wide_bnext` | Phase C v3-fast（`stage_wise=true` + QCF 平衡拆分 16-pin INT8） | **50ep 达 83.22%**（vs Classic 85.56%，gap **2.34 pp**，late-drop 0.79 pp，15.7s/ep） | **CIFAR-10 速度/精度平衡主力配方** |
+| [`configs/train_cifar_bnext_ising_v2.toml`](configs/train_cifar_bnext_ising_v2.toml) | CIFAR-10 / `cifar_shallow_wide_bnext` | Phase B v2（曲率对齐 BOP + 16-pin INT8 + `ema_force_rms`） | **50ep 达 82.29%**（15ep 76.65%，16.8s/ep） | Phase B 基线对照 |
 | [`configs/train_cifar_shallow_wide_ising_v2.toml`](configs/train_cifar_shallow_wide_ising_v2.toml) | CIFAR-10 / `cifar_shallow_wide` | Phase B v2（曲率对齐 BOP + 16-pin INT8 + `ema_force_rms`） | **15ep 达 68.50%**（超同 15ep 旧 Phase 3 +10.80 pp，late-drop 0.18 pp，11.4s/ep） | 原浅宽架构同口径 v2 升级 |
 | [`configs/train_mnist_ising.toml`](configs/train_mnist_ising.toml) | MNIST / `mnist_tiny_cnn` | Modernization / A2（4 sweeps, 1-pin INT8） | **50ep 98.42–98.54%**（Classic 99.40%，3-seed） | MNIST 标准部署配方 |
 | [`configs/train_cifar_shallow_wide_ising.toml`](configs/train_cifar_shallow_wide_ising.toml) | CIFAR-10 / `cifar_shallow_wide` | Phase 3 基线（4 sweeps, 1-pin INT8, 4-bit acc） | **50ep 63.33%** INT8 / 65.24% unquantized（3-seed） | Phase 3 历史报告复现 |
@@ -71,8 +76,11 @@ uv run trainingaccelerate --help
 命令行显式传入的参数会覆盖 TOML 配置文件中的对应字段（例如缩短 `--epochs` 做烟测或固定 `--seed`）：
 
 ```bash
-# CIFAR-10 BNext v2 主力整矩阵 16-pin INT8 配方
-uv run python main.py train --config configs/train_cifar_bnext_ising_v2.toml --seed 2026
+# CIFAR-10 BNext v3 旗舰配方（全阶段 + QCF 平衡拆分 16-pin INT8，50ep 达 84.87%）
+uv run python main.py train --config configs/train_cifar_bnext_ising_v3.toml --seed 2026
+
+# CIFAR-10 BNext v3-fast 快速配方（分阶段 + QCF 平衡拆分 16-pin INT8，50ep 达 83.22%，15.7s/ep）
+uv run python main.py train --config configs/train_cifar_bnext_ising_v3_fast.toml --seed 2026
 
 # CIFAR-10 Shallow-Wide v2 整矩阵 16-pin INT8 配方
 uv run python main.py train --config configs/train_cifar_shallow_wide_ising_v2.toml --seed 2026
@@ -133,6 +141,7 @@ uv run python -m tools.build_iedm_editable_notebook
 
 # 4) 轻量调参与正式实验编排器
 uv run python main.py tune --output outputs/tuning/tuning_results.json
+uv run python -m tools.ising_phase_c_math_ablation --help
 uv run python -m tools.ising_phase_b_ablation --help
 uv run python -m tools.modernized_ising_comparison --help
 uv run python -m tools.ising_accuracy_a2_experiments --help

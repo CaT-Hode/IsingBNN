@@ -28,8 +28,10 @@ _COMPAT_DEFAULT_CONFIG_FIELDS = {
     "ising_residual_scale_mode": "none",
     "ising_residual_alpha": 1.0,
     "ising_accumulator_scale_mode": "residual_rms",
+    "ising_accumulator_eta_floor": 0.0,
     "ising_fixed_spin_pins": 1,
     "ising_h_clip_ratio": None,
+    "ising_quant_field_correction": False,
     "ising_freeze_binary_control": False,
 }
 

@@ -464,6 +464,88 @@ def quantize_augmented_couplings(
     )
 
 
+def materialize_split_pin_j_aug_int8(
+    J: torch.Tensor,
+    H: torch.Tensor,
+    *,
+    bits: int = 8,
+    fixed_spin_pins: int = 1,
+    quant_field_correction_W: torch.Tensor | None = None,
+    collect_stats: bool = True,
+) -> AugmentedQuantization:
+    """Materialize an explicit single-scale symmetric INT matrix [K, N+m, N+m]
+    with balanced split-pin distribution and optional quantization-consistent field.
+
+    Every entry of `code` is an integer in [-qmax, qmax] sharing one scalar `scale`,
+    strictly symmetric with zero diagonal and zero m x m corner.
+    """
+    pins = _validate_fixed_spin_pins(fixed_spin_pins)
+    _validate_method_and_bits("int_sym_augmented", bits)
+    if J.ndim != 2 or J.shape[0] != J.shape[1]:
+        raise ValueError("J must be a square matrix")
+    if H.ndim != 2 or H.shape[1] != J.shape[0]:
+        raise ValueError("H must have shape [K, N] matching J")
+    if J.device != H.device:
+        raise ValueError("J and H must be on the same device")
+
+    size = int(J.shape[0])
+    channels = int(H.shape[0])
+    qmax = 2 ** (bits - 1) - 1
+    qmin = -qmax
+    J0 = J.clone()
+    J0.fill_diagonal_(0.0)
+    H_f = H.to(dtype=J.dtype)
+    half_h_raw = H_f * (0.5 / pins)
+    max_abs = torch.maximum(J0.detach().abs().max(), half_h_raw.detach().abs().max())
+    denom = float(max(qmax - 1, 1)) if quant_field_correction_W is not None else float(qmax)
+    scale = torch.where(max_abs > 0, max_abs / denom, J0.new_tensor(1.0))
+
+    J0_code = torch.round(J0 / scale).clamp_(qmin, qmax)
+    J0_val = J0_code * scale
+    if quant_field_correction_W is not None:
+        H_eff = H_f + 2.0 * (quant_field_correction_W.to(dtype=J.dtype) @ (J0 - J0_val).t())
+    else:
+        H_eff = H_f
+
+    total_code = torch.round((0.5 * H_eff) / scale).clamp_(pins * qmin, pins * qmax)
+    q_low = torch.floor(total_code / float(pins))
+    rem = (total_code - q_low * float(pins)).to(torch.int64)
+    pin_idx = torch.arange(pins, device=J.device, dtype=torch.int64).view(1, 1, pins)
+    pin_codes = torch.where(pin_idx < rem.unsqueeze(-1), q_low.unsqueeze(-1) + 1.0, q_low.unsqueeze(-1))
+    pin_codes = pin_codes.clamp_(qmin, qmax)
+
+    code = J0.new_zeros((channels, size + pins, size + pins))
+    code[:, :size, :size] = J0_code
+    code[:, :size, size:] = pin_codes
+    code[:, size:, :size] = pin_codes.transpose(1, 2)
+    value = code * scale
+
+    J_aug_ref = augment_couplings(J, H_eff, fixed_spin_pins=pins)
+    sat_rate = (
+        float((code.abs() >= qmax).float().mean().item())
+        if collect_stats and code.numel()
+        else 0.0
+    )
+    stats = _statistics(
+        J_aug_ref,
+        value,
+        method="int_sym_augmented",
+        bits=bits,
+        scale=scale,
+        saturation_rate=sat_rate,
+        collect_stats=collect_stats,
+    )
+    stats["fixed_spin_pins"] = pins
+    return AugmentedQuantization(
+        value=value,
+        stats=stats,
+        code=code,
+        scale=scale,
+        qmin=qmin,
+        qmax=qmax,
+    )
+
+
 def quantize_factored_couplings(
     J: torch.Tensor,
     H: torch.Tensor,
@@ -472,12 +554,19 @@ def quantize_factored_couplings(
     bits: int = 8,
     fixed_spin_pins: int = 1,
     collect_stats: bool = False,
+    balanced_pin_rounding: bool = False,
+    quant_field_correction_W: torch.Tensor | None = None,
 ) -> FactoredAugmentedQuantization:
     """Quantize complete J_aug using shared-J0 factored tensors without K-way replication.
 
     Mathematically identical to quantize_augmented_couplings(augment_couplings(J, H,
     fixed_spin_pins=fixed_spin_pins), method=method, bits=bits) for all methods in
     FACTORED_SUPPORTED_METHODS, while using O(N^2 + K*N) instead of O(K*(N+m)^2) memory.
+
+    When method == "int_sym_augmented" and balanced_pin_rounding=True (optionally with
+    quant_field_correction_W), mathematically identical to materialize_split_pin_j_aug_int8:
+    all entries remain single-scale INT8 in [-qmax, qmax] while distributing rounding across
+    the m fixed-spin columns (m x finer effective H resolution) and compensating 2*W_old*(J0-J0_q).
     """
     pins = _validate_fixed_spin_pins(fixed_spin_pins)
     if J.ndim != 2 or J.shape[0] != J.shape[1]:
@@ -493,7 +582,8 @@ def quantize_factored_couplings(
     channels = int(H.shape[0])
     J0 = J.clone()
     J0.fill_diagonal_(0.0)
-    half_h = H.to(dtype=J.dtype) * (0.5 / pins)
+    H_f = H.to(dtype=J.dtype)
+    half_h = H_f * (0.5 / pins)
     wing_weight = 2 * pins
 
     if method == "none":
@@ -518,31 +608,103 @@ def quantize_factored_couplings(
     if method == "int_sym_augmented":
         qmax = 2 ** (bits - 1) - 1
         qmin = -qmax
+        use_qcf = quant_field_correction_W is not None
+        use_balanced = bool(balanced_pin_rounding) and pins > 1
         max_abs = torch.maximum(J0.detach().abs().max(), half_h.detach().abs().max())
-        scale = torch.where(max_abs > 0, max_abs / qmax, J0.new_tensor(1.0))
+        denom = float(max(qmax - 1, 1)) if use_qcf else float(qmax)
+        scale = torch.where(max_abs > 0, max_abs / denom, J0.new_tensor(1.0))
         J0_code = torch.round(J0 / scale).clamp_(qmin, qmax)
-        hh_code = torch.round(half_h / scale).clamp_(qmin, qmax)
         J0_val = J0_code * scale
-        hh_val = hh_code * scale
-        sat_count = (
-            channels * (J0_code.abs() >= qmax).sum()
-            + wing_weight * (hh_code.abs() >= qmax).sum()
-            if collect_stats
-            else None
-        )
-        stats = _factored_statistics(
-            J0,
-            J0_val,
-            half_h,
-            hh_val,
-            channels=channels,
-            fixed_spin_pins=pins,
-            method=method,
-            bits=bits,
-            scale=scale,
-            saturation_count=sat_count,
-            collect_stats=collect_stats,
-        )
+        if use_qcf:
+            H_eff = H_f + 2.0 * (quant_field_correction_W.to(dtype=J.dtype) @ (J0 - J0_val).t())
+            half_h_eff = H_eff * (0.5 / pins)
+        else:
+            H_eff = H_f
+            half_h_eff = half_h
+
+        if use_balanced:
+            total_code = torch.round((0.5 * H_eff) / scale).clamp_(pins * qmin, pins * qmax)
+            hh_val = (total_code * scale) / float(pins)
+            hh_code = total_code / float(pins)
+            if collect_stats:
+                size = int(J0.shape[0])
+                total_elements = channels * (size + pins) * (size + pins)
+                q_low = torch.floor(total_code / float(pins))
+                rem = total_code - q_low * float(pins)
+                n_low = float(pins) - rem
+                q_high = (q_low + 1.0).clamp_(qmin, qmax)
+                diff_j = J0_val - J0
+                err_low = q_low * scale - half_h_eff
+                err_high = q_high * scale - half_h_eff
+                err_sq_sum = (
+                    channels * diff_j.square().sum()
+                    + 2.0 * (n_low * err_low.square() + rem * err_high.square()).sum()
+                )
+                orig_sq_sum = (
+                    channels * J0.detach().square().sum()
+                    + wing_weight * half_h_eff.detach().square().sum()
+                )
+                mse = float((err_sq_sum / total_elements).item()) if total_elements else 0.0
+                denom_sq = float((orig_sq_sum / total_elements).item()) if total_elements else 0.0
+                max_err_low = torch.where(n_low > 0, err_low.detach().abs(), err_low.new_zeros(())).max()
+                max_err_high = torch.where(rem > 0, err_high.detach().abs(), err_high.new_zeros(())).max()
+                max_abs_err = float(
+                    torch.maximum(diff_j.detach().abs().max(), torch.maximum(max_err_low, max_err_high)).item()
+                ) if total_elements else 0.0
+                zero_wings = 2.0 * (n_low * (q_low == 0).to(q_low.dtype) + rem * (q_high == 0).to(q_low.dtype)).sum()
+                zero_count = channels * (J0_val == 0).sum() + zero_wings + channels * pins * pins
+                sat_wings = 2.0 * (
+                    n_low * (q_low.abs() >= qmax).to(q_low.dtype)
+                    + rem * (q_high.abs() >= qmax).to(q_low.dtype)
+                ).sum()
+                sat_count = channels * (J0_code.abs() >= qmax).sum() + sat_wings
+                detached_scale = scale.detach().float()
+                stats = {
+                    "method": method,
+                    "bits": bits,
+                    "source": "augmented_fixed_spin",
+                    "fixed_spin_pins": pins,
+                    "mse": mse,
+                    "relative_mse": float(mse / max(denom_sq, EPS)),
+                    "max_abs_error": max_abs_err,
+                    "zero_rate": float((zero_count.float() / total_elements).item()) if total_elements else 0.0,
+                    "saturation_rate": float((sat_count.float() / total_elements).item()) if total_elements else 0.0,
+                    "total_elements": int(total_elements),
+                    "quantized_element_ops": int(total_elements),
+                    "scale_mean": float(detached_scale.mean().item()),
+                    "scale_min": float(detached_scale.min().item()),
+                    "scale_max": float(detached_scale.max().item()),
+                }
+            else:
+                size = int(J0.shape[0])
+                stats = _minimal_stats(
+                    total_elements=channels * (size + pins) * (size + pins),
+                    method=method,
+                    bits=bits,
+                    fixed_spin_pins=pins,
+                )
+        else:
+            hh_code = torch.round(half_h_eff / scale).clamp_(qmin, qmax)
+            hh_val = hh_code * scale
+            sat_count = (
+                channels * (J0_code.abs() >= qmax).sum()
+                + wing_weight * (hh_code.abs() >= qmax).sum()
+                if collect_stats
+                else None
+            )
+            stats = _factored_statistics(
+                J0,
+                J0_val,
+                half_h_eff,
+                hh_val,
+                channels=channels,
+                fixed_spin_pins=pins,
+                method=method,
+                bits=bits,
+                scale=scale,
+                saturation_count=sat_count,
+                collect_stats=collect_stats,
+            )
         return FactoredAugmentedQuantization(
             J0_value=J0_val,
             half_h_value=hh_val,

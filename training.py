@@ -279,8 +279,10 @@ class TrainConfig:
     ising_residual_scale_mode: str = "none"
     ising_residual_alpha: float = 1.0
     ising_accumulator_scale_mode: str = "residual_rms"
+    ising_accumulator_eta_floor: float = 0.0
     ising_fixed_spin_pins: int = 1
     ising_h_clip_ratio: float | None = None
+    ising_quant_field_correction: bool = False
     ising_freeze_binary_control: bool = False
     ising_loss_diagnostics: bool = False
     ising_loss_diagnostics_interval: int = 1
@@ -686,8 +688,10 @@ def _epoch_history(
         "ising_residual_scale_mode": config.ising_residual_scale_mode if config.mode == "ising" else None,
         "ising_residual_alpha": config.ising_residual_alpha if config.mode == "ising" else None,
         "ising_accumulator_scale_mode": config.ising_accumulator_scale_mode if config.mode == "ising" else None,
+        "ising_accumulator_eta_floor": config.ising_accumulator_eta_floor if config.mode == "ising" else None,
         "ising_fixed_spin_pins": config.ising_fixed_spin_pins if config.mode == "ising" else None,
         "ising_h_clip_ratio": config.ising_h_clip_ratio if config.mode == "ising" else None,
+        "ising_quant_field_correction": config.ising_quant_field_correction if config.mode == "ising" else None,
         "ising_freeze_binary_control": config.ising_freeze_binary_control if config.mode == "ising" else None,
         "ising_loss_diagnostics": config.ising_loss_diagnostics if config.mode == "ising" else None,
         "ising_loss_diagnostics_interval": config.ising_loss_diagnostics_interval if config.mode == "ising" else None,
@@ -856,8 +860,10 @@ def run_training(
         ising_residual_scale_mode=config.ising_residual_scale_mode,
         ising_residual_alpha=config.ising_residual_alpha,
         ising_accumulator_scale_mode=config.ising_accumulator_scale_mode,
+        ising_accumulator_eta_floor=config.ising_accumulator_eta_floor,
         ising_fixed_spin_pins=config.ising_fixed_spin_pins,
         ising_h_clip_ratio=config.ising_h_clip_ratio,
+        ising_quant_field_correction=config.ising_quant_field_correction,
         compute_profile_scale_mode=config.compute_profile_scale_mode,
         weight_decay=config.weight_decay,
     )
@@ -982,12 +988,14 @@ def run_training(
             f"{config.ising_coupling_quant_bits}bit "
             f"fixed_spin_pins={config.ising_fixed_spin_pins} "
             f"h_clip_ratio={config.ising_h_clip_ratio} "
+            f"quant_field_correction={config.ising_quant_field_correction} "
             f"residual_scale_mode={config.ising_residual_scale_mode} "
             f"residual_alpha={config.ising_residual_alpha} "
             f"accumulator_bits={config.ising_accumulator_bits} "
             f"accumulator_mu={config.ising_accumulator_mu} "
             f"accumulator_deadzone={config.ising_accumulator_deadzone} "
             f"accumulator_scale_mode={config.ising_accumulator_scale_mode} "
+            f"accumulator_eta_floor={config.ising_accumulator_eta_floor} "
             f"accumulator_formula={accumulator_formula} "
             f"freeze_binary_control={config.ising_freeze_binary_control} "
             f"loss_diagnostics={config.ising_loss_diagnostics} "

@@ -45,6 +45,14 @@ CASE_STYLE: dict[str, dict[str, Any]] = {
     "exp3b_curv_int8_p16_bnext": {"label": "Phase B BNext Mild (16-pin INT8)", "color": "#0891B2", "ls": "-.", "lw": 1.9},
     "exp3d_curv_strong_int8_p16_bnext": {"label": "Phase B BNext v2 (16-pin INT8)", "color": "#2563EB", "ls": "-", "lw": 2.4},
     "exp3c_classic_bnext": {"label": "Classic STE BNext (Ref)", "color": "#111827", "ls": "-", "lw": 2.2},
+    "c0_base_v2_p16": {"label": "v2 Baseline (16-pin, clip=3)", "color": "#6B7280", "ls": "--", "lw": 1.8},
+    "c1_qcf_noclip_p16": {"label": "v2 + QCF Split-Pin (16-pin)", "color": "#0891B2", "ls": "-.", "lw": 1.9},
+    "c2_qcf_diag_floor_p16": {"label": "QCF + Diag + Floor=0.82 (16-pin)", "color": "#F59E0B", "ls": ":", "lw": 1.8},
+    "c3_allstage_qcf_diag_floor_p16": {"label": "All-Stage + Floor=0.84 (16-pin)", "color": "#7C3AED", "ls": "-.", "lw": 1.9},
+    "c4_qcf_diag_floor_p32": {"label": "QCF + Diag + Floor=0.82 (32-pin)", "color": "#D97706", "ls": ":", "lw": 1.8},
+    "c7_stagewise_qcf_diag_settle_p16": {"label": "v3-Fast Stage-Wise QCF (16-pin)", "color": "#059669", "ls": "-", "lw": 2.1},
+    "c6_allstage_qcf_diag_settle_p16": {"label": "v3 Flagship All-Stage QCF (16-pin)", "color": "#2563EB", "ls": "-", "lw": 2.5},
+    "ref_classic_bnext": {"label": "Classic STE BNext (Ref)", "color": "#111827", "ls": "-", "lw": 2.2},
 }
 
 
@@ -126,7 +134,11 @@ def _extract_max_zero_rate_series(history: list[dict[str, Any]]) -> list[float]:
     return series
 
 
-def plot_ablation_overview(results_dir: Path, out_dir: Path) -> list[Path]:
+def plot_ablation_overview(
+    results_dir: Path,
+    out_dir: Path,
+    title: str = "Phase B/C Diagnostic Ablation: Whole-J_aug INT8 Ising Optimization",
+) -> list[Path]:
     configure_style()
     summary_path = results_dir / "ablation_results.json"
     if not summary_path.exists():
@@ -189,19 +201,23 @@ def plot_ablation_overview(results_dir: Path, out_dir: Path) -> list[Path]:
             color="#111827",
         )
 
-    # Panel (c): Per-stage accepted Hamming distance for active Ising runs
-    active_ising = [
+    # Panel (c): Per-stage (or mean vs late) accepted Hamming distance for active Ising runs
+    active_stage_ising = [
         r for r in rows
         if r.get("mode") == "ising" and r.get("stage_acc_ham") not in (None, "", "{}")
     ]
-    if active_ising:
+    active_phase_c_ising = [
+        r for r in rows
+        if r.get("mode") == "ising" and "late_acc_ham" in r
+    ]
+    if active_stage_ising:
         stage_names = ["layer1", "layer2", "layer3"]
-        x = np.arange(len(active_ising))
+        x = np.arange(len(active_stage_ising))
         width = 0.24
         stage_colors = ["#2563EB", "#059669", "#D97706"]
         for s_idx, stage in enumerate(stage_names):
             vals = []
-            for row in active_ising:
+            for row in active_stage_ising:
                 raw_map = row["stage_acc_ham"]
                 parsed = json.loads(raw_map) if isinstance(raw_map, str) else dict(raw_map)
                 vals.append(float(parsed.get(stage, 0.0)) * 100.0)
@@ -215,8 +231,10 @@ def plot_ablation_overview(results_dir: Path, out_dir: Path) -> list[Path]:
             )
         ax_stage.set_xticks(x)
         ax_stage.set_xticklabels(
-            [CASE_STYLE.get(r["name"], {}).get("label", r["name"]).replace(" (", "\n(") for r in active_ising],
-            fontsize=7.8,
+            [CASE_STYLE.get(r["name"], {}).get("label", r["name"]).replace(" (", "\n(") for r in active_stage_ising],
+            fontsize=7.6,
+            rotation=15,
+            ha="right",
         )
         ax_stage.set_ylabel("Mean Accepted Flip Rate (%)")
         ax_stage.set_title("(c) Per-Stage Binary Unfreezing & INT8 Zero-Rate")
@@ -225,7 +243,7 @@ def plot_ablation_overview(results_dir: Path, out_dir: Path) -> list[Path]:
         ax_stage.legend(loc="upper center", ncol=3, frameon=True, framealpha=0.92, fontsize=7.8)
 
         ax_zr = ax_stage.twinx()
-        zr_vals = [float(r.get("max_zero_rate", 0.0)) * 100.0 for r in active_ising]
+        zr_vals = [float(r.get("max_zero_rate", 0.0)) * 100.0 for r in active_stage_ising]
         ax_zr.plot(x, zr_vals, color="#DC2626", marker="D", lw=1.8, markersize=5.5, label="Max INT8 zero-rate (%)")
         ax_zr.set_ylim(0.0, max(zr_vals) * 1.22 if max(zr_vals) > 0 else 1.0)
         ax_zr.set_ylabel("Max INT8 Zero-Rate (%)", color="#DC2626")
@@ -233,6 +251,35 @@ def plot_ablation_overview(results_dir: Path, out_dir: Path) -> list[Path]:
         ax_zr.spines["top"].set_visible(False)
         ax_zr.grid(False)
         ax_zr.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=7.8)
+    elif active_phase_c_ising:
+        x = np.arange(len(active_phase_c_ising))
+        width = 0.34
+        mean_vals = [float(r.get("mean_acc_ham", 0.0)) * 100.0 for r in active_phase_c_ising]
+        late_vals = [float(r.get("late_acc_ham", 0.0)) * 100.0 for r in active_phase_c_ising]
+        ax_stage.bar(x - width / 2, mean_vals, width=width, label="Overall Flip Rate (%)", color="#2563EB", alpha=0.88)
+        ax_stage.bar(x + width / 2, late_vals, width=width, label="Late-Epoch Flip Rate (%)", color="#D97706", alpha=0.88)
+        ax_stage.set_xticks(x)
+        ax_stage.set_xticklabels(
+            [CASE_STYLE.get(r["name"], {}).get("label", r["name"]) for r in active_phase_c_ising],
+            fontsize=7.3,
+            rotation=22,
+            ha="right",
+        )
+        max_bar = max(max(mean_vals, default=0.5), max(late_vals, default=0.5))
+        ax_stage.set_ylim(0.0, max_bar * 1.28)
+        ax_stage.set_ylabel("Accepted Hamming Flip Rate (%)")
+        ax_stage.set_title("(c) Overall vs Late-Epoch Settling & INT8 Zero-Rate")
+        ax_stage.legend(loc="upper left", frameon=True, framealpha=0.92, fontsize=7.5)
+
+        ax_zr = ax_stage.twinx()
+        zr_vals = [float(r.get("max_zero_rate", 0.0)) * 100.0 for r in active_phase_c_ising]
+        ax_zr.plot(x, zr_vals, color="#DC2626", marker="D", lw=1.8, markersize=5.0, label="Max INT8 zero-rate (%)")
+        ax_zr.set_ylim(0.0, max(zr_vals) * 1.28 if max(zr_vals) > 0 else 1.0)
+        ax_zr.set_ylabel("Max INT8 Zero-Rate (%)", color="#DC2626")
+        ax_zr.tick_params(axis="y", labelcolor="#DC2626")
+        ax_zr.spines["top"].set_visible(False)
+        ax_zr.grid(False)
+        ax_zr.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=7.5)
     else:
         ax_stage.text(0.5, 0.5, "No active Ising stage diagnostics found", ha="center", va="center")
 
@@ -249,29 +296,31 @@ def plot_ablation_overview(results_dir: Path, out_dir: Path) -> list[Path]:
         ax_delta.set_yscale("symlog", linthresh=0.025)
         ax_delta.set_xticks(x)
         ax_delta.set_xticklabels(
-            [CASE_STYLE.get(r["name"], {}).get("label", r["name"]).replace(" (", "\n(") for r in delta_rows],
-            fontsize=7.8,
+            [CASE_STYLE.get(r["name"], {}).get("label", r["name"]) for r in delta_rows],
+            fontsize=7.3,
+            rotation=22,
+            ha="right",
         )
         for bar, val in list(zip(bars_cur, cur_vals)) + list(zip(bars_nxt, nxt_vals)):
             va = "bottom" if val >= 0 else "top"
-            offset = 0.002 if val >= 0 else -0.002
+            offset = 0.0018 if val >= 0 else -0.0018
             ax_delta.text(
                 bar.get_x() + bar.get_width() / 2.0,
                 val + offset,
                 f"{val:+.3f}",
                 ha="center",
                 va=va,
-                fontsize=6.8,
+                fontsize=6.6,
                 color="#111827",
                 rotation=0,
             )
         ax_delta.set_ylabel("Isolated Loss Delta (symlog; negative = descent)")
         ax_delta.set_title("(d) Isolated Ising Step Loss Deltas")
-        ax_delta.legend(loc="upper right", frameon=True)
+        ax_delta.legend(loc="lower right", frameon=True, framealpha=0.92, fontsize=7.5)
     else:
         ax_delta.text(0.5, 0.5, "No loss diagnostic records found", ha="center", va="center")
 
-    fig.suptitle("Phase B Diagnostic Ablation: Curvature-Aligned BOP, 16-Pin INT8, and BNext", fontsize=12.5, fontweight="bold")
+    fig.suptitle(title, fontsize=12.5, fontweight="bold")
     fig.tight_layout(rect=(0, 0, 1, 0.96))
     return _save_figure(fig, out_dir, "phase_b_ablation_overview")
 
@@ -390,9 +439,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Plot Phase B ablation and convergence study figures.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    p_ablation = subparsers.add_parser("ablation", help="Plot Phase B ablation overview from ablation_results.json.")
+    p_ablation = subparsers.add_parser("ablation", help="Plot Phase B/C ablation overview from ablation_results.json.")
     p_ablation.add_argument("--results_dir", type=Path, required=True)
     p_ablation.add_argument("--out_dir", type=Path, required=True)
+    p_ablation.add_argument("--title", type=str, default="Phase B/C Diagnostic Ablation: Whole-J_aug INT8 Ising Optimization")
 
     p_conv = subparsers.add_parser("convergence", help="Plot extended convergence dynamics from history JSON files.")
     p_conv.add_argument(
@@ -409,7 +459,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = build_parser().parse_args()
     if args.command == "ablation":
-        saved = plot_ablation_overview(args.results_dir, args.out_dir)
+        saved = plot_ablation_overview(args.results_dir, args.out_dir, title=args.title)
     else:
         saved = plot_convergence_dynamics(parse_run_specs(args.run), args.out_dir, title=args.title)
     for path in saved:

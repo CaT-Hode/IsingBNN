@@ -1651,3 +1651,119 @@ def test_phase_b_defaults_preserve_legacy_trajectory_fingerprint():
     assert fp_phase_b["sha256"] != fp_default["sha256"]
     assert fp_phase_b["payload"]["train_config"]["ising_residual_scale_mode"] == "curvature_aligned"
     assert fp_phase_b["payload"]["train_config"]["ising_fixed_spin_pins"] == 16
+    assert "ising_accumulator_eta_floor" not in fp_default["payload"]["train_config"]
+    assert "ising_quant_field_correction" not in fp_default["payload"]["train_config"]
+
+
+def test_qcf_balanced_split_pin_matches_explicit_single_scale_int8_j_aug():
+    import math
+    from solver.quantization import (
+        materialize_split_pin_j_aug_int8,
+        quantize_factored_couplings,
+    )
+
+    torch.manual_seed(7)
+    N, K, pins = 128, 12, 16
+    X = torch.sign(torch.randn(512, N))
+    X[X == 0] = 1.0
+    J = (X.t() @ X) / X.shape[0]
+    W_old = torch.sign(torch.randn(K, N))
+    W_old[W_old == 0] = 1.0
+    residual = 0.5 * torch.randn(K, N)
+    H = residual - 2.0 * (W_old @ J)
+
+    dense_q = materialize_split_pin_j_aug_int8(
+        J, H, bits=8, fixed_spin_pins=pins, quant_field_correction_W=W_old, collect_stats=True
+    )
+    factored_q = quantize_factored_couplings(
+        J,
+        H,
+        method="int_sym_augmented",
+        bits=8,
+        fixed_spin_pins=pins,
+        collect_stats=True,
+        balanced_pin_rounding=True,
+        quant_field_correction_W=W_old,
+    )
+
+    # Verify strict single-scale symmetric INT8 contract on explicit J_aug
+    assert dense_q.code is not None
+    assert torch.equal(dense_q.code, dense_q.code.round())
+    assert int(dense_q.code.min().item()) >= -127
+    assert int(dense_q.code.max().item()) <= 127
+    assert torch.equal(dense_q.code, dense_q.code.transpose(1, 2))
+    assert torch.all(dense_q.code[:, N:, N:] == 0)
+    assert torch.allclose(dense_q.scale, factored_q.scale)
+
+    # Verify factored initial force matches explicit dense J_aug bit-for-bit
+    fixed = torch.ones(K, pins, dtype=W_old.dtype)
+    s_aug = torch.cat([W_old, fixed], dim=1)
+    f_dense = -2.0 * torch.bmm(s_aug.unsqueeze(1), dense_q.value.transpose(1, 2)).squeeze(1)[:, :-pins]
+    f_factored = -2.0 * (W_old @ factored_q.J0_value.t() + float(pins) * factored_q.half_h_value)
+    assert torch.allclose(f_dense, f_factored, atol=1e-5)
+
+    # Verify factored stats match materialized dense J_aug stats
+    for key in ("mse", "relative_mse", "max_abs_error", "zero_rate", "saturation_rate", "scale_mean"):
+        assert math.isclose(factored_q.stats[key], dense_q.stats[key], rel_tol=1e-5, abs_tol=1e-6), key
+
+    # Verify huge initial-force error reduction vs naive identical-pin INT8
+    J0 = J.clone()
+    J0.fill_diagonal_(0.0)
+    f_exact = -2.0 * (W_old @ J0.t() + 0.5 * H)
+    naive_q = quantize_factored_couplings(
+        J, H, method="int_sym_augmented", bits=8, fixed_spin_pins=pins, collect_stats=False
+    )
+    f_naive = -2.0 * (W_old @ naive_q.J0_value.t() + float(pins) * naive_q.half_h_value)
+    err_naive = (f_naive - f_exact).abs().mean().item()
+    err_qcf = (f_factored - f_exact).abs().mean().item()
+    assert err_qcf < err_naive * 0.15
+
+
+def test_curvature_aligned_diag_and_accumulator_eta_floor():
+    from models.bnn import configure_binary_layers_for_ising
+    from solver.cuda_ising import PBitCUDAIsingMachine
+
+    torch.manual_seed(11)
+    model = torch.nn.Sequential(BinaryLinear(4, 2, bias=False))
+    configure_binary_layers_for_ising(model, enabled=True)
+    solver = PBitCUDAIsingMachine(num_sweeps=6, beta_init=2.0, beta_final=6.0, update_prob=0.5)
+    opt = DynamicTargetQUBOOptimizer(
+        model,
+        solver,
+        eta=0.1,
+        gamma=0.1,
+        stage_wise=False,
+        residual_scale_mode="curvature_aligned_diag",
+        residual_alpha=1.2,
+        accumulator_bits=4,
+        accumulator_mu=2.6,
+        accumulator_scale_mode="curvature_aligned",
+        accumulator_eta_floor=0.85,
+        quant_field_correction=True,
+        coupling_quant_method="int_sym_augmented",
+        fixed_spin_pins=16,
+    )
+    # Construct J with non-uniform diagonal [0.25, 1.0, 2.0, 4.0]
+    J = torch.diag(torch.tensor([0.25, 1.0, 2.0, 4.0]))
+    W_old = torch.ones(2, 4)
+    res = torch.ones(2, 4)  # normalized_res = +1 everywhere
+    H_raw = res - 2.0 * (W_old @ J)
+
+    # Saturate accumulator to -7 (pushing positive field) and decay eta -> 0
+    opt._accumulators["0"] = torch.full((2, 4), -7, dtype=torch.int8)
+    opt.eta = 0.0
+    H_total, eff_gamma, _ = opt._apply_memory_fields(
+        "0", J, H_raw, W_old, precomputed_residual=res, collect_diagnostics=False
+    )
+    # At eta=0: residual contribution vanishes (0), accumulator keeps 0.85*mu*J_diag_i
+    # Note: _accumulate_votes added -1 vote to -7 -> still clamped at -7
+    expected_drive = (2.6 * 0.85) * J.diag().unsqueeze(0) - 0.1 * J.diag().unsqueeze(0) * W_old
+    actual_drive = H_total + 2.0 * (W_old @ J)
+    assert torch.allclose(actual_drive, expected_drive, atol=1e-5)
+    # Per-coordinate effective_gamma scales proportionally with J_diag_i
+    assert torch.allclose(eff_gamma[0], 0.1 * J.diag(), atol=1e-6)
+    # Controls serialize cleanly when non-default
+    state = opt.state_dict()
+    assert state["controls"]["accumulator_eta_floor"] == 0.85
+    assert state["controls"]["quant_field_correction"] is True
+    opt.load_state_dict(state)

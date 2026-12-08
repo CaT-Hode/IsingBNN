@@ -11,6 +11,7 @@ from solver.diagnostics import IsingDiagnosticsRecorder
 from solver.quantization import (
     FACTORED_SUPPORTED_METHODS,
     augment_couplings,
+    materialize_split_pin_j_aug_int8,
     quantize_augmented_couplings,
     quantize_factored_couplings,
 )
@@ -72,8 +73,10 @@ class DynamicTargetQUBOOptimizer:
         residual_scale_mode: str = "none",
         residual_alpha: float = 1.0,
         accumulator_scale_mode: str = "residual_rms",
+        accumulator_eta_floor: float = 0.0,
         fixed_spin_pins: int = 1,
         h_clip_ratio: float | None = None,
+        quant_field_correction: bool = False,
     ):
         self.model = model
         self.ising_solver = ising_solver
@@ -92,7 +95,7 @@ class DynamicTargetQUBOOptimizer:
         self.accumulator_deadzone = float(accumulator_deadzone)
         if not math.isfinite(self.accumulator_deadzone) or not 0.0 <= self.accumulator_deadzone < 1.0:
             raise ValueError("accumulator_deadzone must be finite and in [0, 1)")
-        if residual_scale_mode not in {"none", "curvature_aligned"}:
+        if residual_scale_mode not in {"none", "curvature_aligned", "curvature_aligned_diag"}:
             raise ValueError(f"Unsupported residual_scale_mode: {residual_scale_mode!r}")
         self.residual_scale_mode = residual_scale_mode
         self.residual_alpha = float(residual_alpha)
@@ -101,6 +104,9 @@ class DynamicTargetQUBOOptimizer:
         if accumulator_scale_mode not in {"residual_rms", "curvature_aligned"}:
             raise ValueError(f"Unsupported accumulator_scale_mode: {accumulator_scale_mode!r}")
         self.accumulator_scale_mode = accumulator_scale_mode
+        self.accumulator_eta_floor = float(accumulator_eta_floor)
+        if not math.isfinite(self.accumulator_eta_floor) or not 0.0 <= self.accumulator_eta_floor <= 1.0:
+            raise ValueError("accumulator_eta_floor must be finite and in [0, 1]")
         if type(fixed_spin_pins) is not int or fixed_spin_pins <= 0:
             raise ValueError("fixed_spin_pins must be a positive integer")
         self.fixed_spin_pins = fixed_spin_pins
@@ -109,6 +115,7 @@ class DynamicTargetQUBOOptimizer:
             not math.isfinite(self.h_clip_ratio) or self.h_clip_ratio <= 0.0
         ):
             raise ValueError("h_clip_ratio must be finite and positive, or None")
+        self.quant_field_correction = bool(quant_field_correction)
         self._accumulators = {}
         self._force_rms_ema = {}
         self.target_ema_decay = float(target_ema_decay)
@@ -203,10 +210,14 @@ class DynamicTargetQUBOOptimizer:
             controls["residual_alpha"] = self.residual_alpha
         if self.accumulator_scale_mode != "residual_rms":
             controls["accumulator_scale_mode"] = self.accumulator_scale_mode
+        if self.accumulator_eta_floor != 0.0:
+            controls["accumulator_eta_floor"] = self.accumulator_eta_floor
         if self.fixed_spin_pins != 1:
             controls["fixed_spin_pins"] = self.fixed_spin_pins
         if self.h_clip_ratio is not None:
             controls["h_clip_ratio"] = self.h_clip_ratio
+        if self.quant_field_correction:
+            controls["quant_field_correction"] = self.quant_field_correction
         return controls
 
     def _accumulator_state_dict(self):
@@ -993,15 +1004,21 @@ class DynamicTargetQUBOOptimizer:
             if precomputed_residual is not None
             else self._gradient_residual(J, H, W_old_bin)
         )
-        curvature_aligned = self.residual_scale_mode == "curvature_aligned"
+        curvature_aligned = self.residual_scale_mode in {"curvature_aligned", "curvature_aligned_diag"}
+        per_coord_diag = self.residual_scale_mode == "curvature_aligned_diag"
         acc_curvature_aligned = self.accumulator_scale_mode == "curvature_aligned"
 
         if curvature_aligned or acc_curvature_aligned:
-            diag_scale = J.detach().diag().float().mean().clamp_min(1e-4)
+            if per_coord_diag:
+                diag_scale = J.detach().diag().float().clamp_min(1e-4).unsqueeze(0)
+            else:
+                diag_scale = J.detach().diag().float().mean().clamp_min(1e-4)
             eta_factor = self._eta_schedule_factor()
+            acc_eta_factor = self.accumulator_eta_floor + (1.0 - self.accumulator_eta_floor) * eta_factor
         else:
             diag_scale = None
             eta_factor = 1.0
+            acc_eta_factor = 1.0
 
         # Base linear field: in curvature_aligned mode, align channel-normalized residual
         # to the single-bit quadratic curvature barrier 2*J_diag (annealed with eta_factor).
@@ -1020,7 +1037,7 @@ class DynamicTargetQUBOOptimizer:
 
         if self.accumulator_bits == 0:
             if curvature_aligned:
-                effective_gamma = (self.gamma * diag_scale).expand(H.shape[0], 1)
+                effective_gamma = (self.gamma * diag_scale).expand(H.shape[0], H.shape[1] if per_coord_diag else 1)
             else:
                 residual_rms = torch.sqrt(
                     residual.detach().float().square().mean(dim=1, keepdim=True)
@@ -1041,12 +1058,12 @@ class DynamicTargetQUBOOptimizer:
 
         state, vote, residual_rms = self._accumulate_votes(layer_name, residual)
         if curvature_aligned:
-            effective_gamma = (self.gamma * diag_scale).expand(H.shape[0], 1)
+            effective_gamma = (self.gamma * diag_scale).expand(H.shape[0], H.shape[1] if per_coord_diag else 1)
         else:
             effective_gamma = self.gamma * residual_rms
 
         if acc_curvature_aligned:
-            acc_scale = (self.accumulator_mu * eta_factor) * diag_scale
+            acc_scale = (self.accumulator_mu * acc_eta_factor) * diag_scale
             accumulator_field = -acc_scale * state.to(residual_rms.dtype) / 7.0
         else:
             accumulator_field = (
@@ -1284,6 +1301,10 @@ class DynamicTargetQUBOOptimizer:
             fixed_spin_pins=pins,
         )
 
+        use_qcf = (
+            self.quant_field_correction
+            and self.coupling_quant_method == "int_sym_augmented"
+        )
         if self._can_use_factored_path(int_mac_diagnostics=int_mac_diagnostics):
             quantized = quantize_factored_couplings(
                 J,
@@ -1292,6 +1313,8 @@ class DynamicTargetQUBOOptimizer:
                 bits=self.coupling_quant_bits,
                 fixed_spin_pins=pins,
                 collect_stats=diagnostics,
+                balanced_pin_rounding=use_qcf,
+                quant_field_correction_W=W_old_bin if use_qcf else None,
             )
             self._record_quantization(layer_name, quantized.stats)
             initial_force = None
@@ -1319,13 +1342,40 @@ class DynamicTargetQUBOOptimizer:
             )
             return solved.reshape(output_shape)
 
-        J_aug_complete = augment_couplings(J, H, fixed_spin_pins=pins)
-        J_aug, int_meta = self._quantize_couplings(
-            J_aug_complete,
-            layer_name,
-            int_mac_diagnostics=int_mac_diagnostics,
-            collect_stats=diagnostics or int_mac_diagnostics,
-        )
+        if use_qcf:
+            q_dense = materialize_split_pin_j_aug_int8(
+                J,
+                H,
+                bits=self.coupling_quant_bits,
+                fixed_spin_pins=pins,
+                quant_field_correction_W=W_old_bin,
+                collect_stats=diagnostics or int_mac_diagnostics,
+            )
+            self._record_quantization(layer_name, q_dense.stats)
+            J_aug = q_dense.value
+            int_meta = None
+            if int_mac_diagnostics and q_dense.code is not None and q_dense.scale is not None:
+                int_meta = {
+                    "method": self.coupling_quant_method,
+                    "bits": self.coupling_quant_bits,
+                    "source": "augmented_fixed_spin",
+                    "encoding": "symmetric",
+                    "scale": q_dense.scale.detach(),
+                    "zero_point": None,
+                    "qmin": q_dense.qmin,
+                    "qmax": q_dense.qmax,
+                    "J_aug_code": q_dense.code.detach(),
+                    "force_multiplier": self.int_mac_force_multiplier,
+                    "beta_effective_multiplier": self.int_mac_beta_multiplier,
+                }
+        else:
+            J_aug_complete = augment_couplings(J, H, fixed_spin_pins=pins)
+            J_aug, int_meta = self._quantize_couplings(
+                J_aug_complete,
+                layer_name,
+                int_mac_diagnostics=int_mac_diagnostics,
+                collect_stats=diagnostics or int_mac_diagnostics,
+            )
         initial_force = None
         if self.force_scale_mode in {"batch_rms", "ema_force_rms"} or "_force_scale" in self.__dict__:
             fixed_spin = torch.ones(W_old_bin.shape[0], pins, dtype=W_old_bin.dtype, device=W_old_bin.device)

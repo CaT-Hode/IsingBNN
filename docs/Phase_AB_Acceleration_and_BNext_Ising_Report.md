@@ -65,4 +65,69 @@
 | **`exp3d_curv_strong_int8_p16_bnext`** | **`bnext`** | **v2 旗舰整矩阵 16-pin INT8** | **`76.65%`** | **`1010.6`** | **`1.04 pp`** | **`0.0057 / 0.0035 / 0.0023`** | **`0.0041`** | **`-0.0189`** | **`-0.0025`** | **`11.93 s`** | `1,421 MB` |
 | `exp3c_classic_bnext` | `bnext` | Classic STE 参考上界 | `81.18%` | `1061.2` | `0.01 pp` | — | — | — | — | `8.81 s` | `1,140 MB` |
 
-对应标准化配方已沉淀至 `configs/train_cifar_bnext_ising_v2.toml` 与 `configs/train_cifar_shallow_wide_ising_v2.toml`，后续长程收敛与数学精调结果将在第 5 节持续补充。
+对应标准化配方已沉淀至 `configs/train_cifar_bnext_ising_v2.toml` 与 `configs/train_cifar_shallow_wide_ising_v2.toml`。
+
+---
+
+## 5. 50-Epoch 长程收敛观察与 Phase C 整矩阵 INT8 数学优化（v3）
+
+为观察完整余弦退火收敛趋势并挖掘 INT8 精度边界内的数学可优化空间，我们在 `CIFARShallowWideBNext`（`seed=2026`）上完成了 **50-epoch 基线收敛追踪 → 实测误差拆解 → 25-epoch 受控数学消融 → 50-epoch v3 确认** 全链条验证。
+
+### 5.1 50-Epoch v2 基线暴露的两大数学瓶颈
+
+1. **INT8 初始力抵消噪声与等值多 pin 舍入误差**：
+   在完整 `J_aug` 单标度对称 INT8（`scale = s`）下，由于外场 $H = -2 W_{\text{old}} J + \tilde{r}_{\text{mem}}$，在初态 $w = W_{\text{old}}$ 处存在两项显著量化误差：
+   $$f_{\text{INT8}}(W_{\text{old}}) - f_{\text{exact}}(W_{\text{old}}) = \underbrace{-2 W_{\text{old}}(\hat{J}_0 - J_0)}_{O(\sqrt{N} \cdot s)} \;\underbrace{-\; (2 m \hat{h} - H)}_{O(m \cdot s)}$$
+   在 50-epoch 已训练 checkpoint 上实测（`m=16`, `h_clip_ratio=3.0`），`layer3.0.conv1` 初始力噪声高达 **`Err_std = 0.5538, Err_max = 2.0082`**（达到整条翻转能垒 $2 J_{\text{diag}} \approx 1.84$ 量级！）。
+2. **余弦退火后半程硬冻结与分阶段吞吐瓶颈**：
+   - 在 v2 50-epoch 轨迹中，Epoch 35–50 期间 `eta_factor -> 0` 使 `layer1/layer2` 提前进入 `0.00000` 冻结，同时 `stage_wise=True` 使每层仅获得 AdamW 1/3 的更新次数（65 次/轮 vs 195 次/轮）。
+
+### 5.2 三项严格单标度整矩阵 INT8 数学改进
+
+1. **量化一致外场（QCF）+ 平衡拆分多 pin 编码（`ising_quant_field_correction=true`, `h_clip_ratio=None`）**：
+   - **QCF**：使用已量化 $\hat{J}_0$ 构造补偿外场 $H_{\text{QCF}} = H + 2 W_{\text{old}}(J_0 - \hat{J}_0)$，消除 $O(\sqrt{N}\cdot s)$ 抵消噪声（预留 1 LSB 余量 `denom = qmax - 1` 保证零截断饱和）。
+   - **平衡拆分多 pin**：将总整数预算 $Q = \operatorname{clip}(\operatorname{round}(\tfrac{1}{2} H_{\text{QCF}} / s), -m q_{\max}, +m q_{\max})$ 拆为 $r = Q \bmod m$ 列存放 $\lfloor Q/m \rfloor + 1$、其余 $m - r$ 列存放 $\lfloor Q/m \rfloor$。矩阵 `[K, N+m, N+m]` 的每个元素仍严格为单标度 `[-127, 127]` INT8 整数，但 $H$ 的有效舍入误差由 $\pm m s$ 降至 $\pm s$（免费获得 **4-bit / 16×** 外场精度）。
+   - **实测已训练 BNext checkpoint 初始力误差对比（`m=16`, 严格同单标度 INT8）**：
+
+| 层 | $N$ | 当前 `Err_std` / `Err_max` | **QCF + 拆分 pin `Err_std` / `Err_max`** | 误差缩减倍数 |
+|---|---:|---:|---:|---:|
+| `layer1.0.conv1` | 288 | `0.1557` / `0.5710` | **`0.0066` / `0.0116`** | **23.4× / 49.4×** |
+| `layer2.0.conv2` | 576 | `0.2737` / `1.3434` | **`0.0096` / `0.1074`** | **28.6× / 12.5×** |
+| `layer3.0.conv1` | 576 | `0.5538` / `2.0082` | **`0.0128` / `0.3494`** | **43.4× / 5.7×** |
+| `layer3.0.conv2` | 1008 | `0.3932` / `1.8332` | **`0.0111` / `0.1649`** | **35.5× / 11.1×** |
+
+2. **逐坐标对角曲率对齐（`ising_residual_scale_mode="curvature_aligned_diag"`）**：
+   以 `[1, N]` 向量 `J.diag()` 取代层均值标量，使 `3×3` 卷积角点（$J_{ii}=0.766$）、边点（$0.875$）与中心点（$1.000$）严格对齐各自的局部翻转能垒 $2 J_{ii}$。
+3. **调参规律发现：延长中程探索窗口 + 保证尾期自然收口 + 全阶段更新**：
+   25-epoch 受控消融清晰揭示了关键物理规律（`tools/ising_phase_c_math_ablation.py`）：
+
+### 5.3 25-Epoch 受控数学消融矩阵（`CIFARShallowWideBNext`, `seed=2026`）
+
+| 用例 | 关键改动 | Final Acc | Best Acc | Train Loss | AUC | Late Drop | `late_ham` | `dL_cur` | `dL_nxt` | 耗时/ep |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `c0_base_v2_p16` | v2 基线 (`stage_wise=True, m=16, clip=3`) | `79.22%` | `79.22%` | `0.5147` | `1772.4` | `2.11 pp` | `0.00002` | `-0.0151` | `+0.0006` | `16.9 s` |
+| `c1_qcf_noclip_p16` | **+ QCF & 平衡拆分 pin（无 clip, 同 `m=16`）** | **`79.68%`** | **`79.68%`** | `0.5087` | `1773.2` | **`0.39 pp`** | `0.00000` | `-0.0160` | **`-0.0028`** | `17.7 s` |
+| `c2_qcf_diag_floor_p16` | + `diag` + `acc_eta_floor=0.82`（尾期过活跃反例） | `78.64%` | `79.01%` | `0.5462` | `1760.4` | `0.41 pp` | `0.00359` | `-0.0279` | `+0.0019` | `17.7 s` |
+| `c4_qcf_diag_floor_p32` | 同 `c2` 改 `m=32`（`+0.30 pp`, `qz` 减半至 `0.0028`） | `78.94%` | `79.44%` | `0.5401` | `1762.1` | `0.72 pp` | `0.00368` | `-0.0280` | `+0.0031` | `17.0 s` |
+| `c3_allstage_qcf_diag_floor_p16` | `stage_wise=False` + `acc_floor=0.84`（尾期扰动） | `80.74%` | `81.37%` | `0.4760` | `1832.9` | `2.38 pp` | `0.00318` | `-0.0511` | `-0.0007` | `36.0 s` |
+| **`c7_stagewise_qcf_diag_settle_p16`** | **快分阶段 v3 (`QCF+diag+μ=3.2+自然收口`)** | **`80.58%`** | **`80.58%`** | **`0.4851`** | **`1793.8`** | **`0.31 pp`** | `0.00000` | `-0.0220` | `+0.0024` | **`15.8 s`** |
+| **`c6_allstage_qcf_diag_settle_p16`** | **旗舰全阶段 v3 (`stage_wise=False+QCF+diag+μ=3.2+自然收口`)** | **`82.94%`** | **`82.94%`** | **`0.4167`** | **`1835.2`** | `2.90 pp` | `0.00000` | **`-0.0477`** | **`-0.0019`** | `34.8 s` |
+| `ref_classic_bnext` | Classic STE 参考上界 | `83.88%` | `84.02%` | `0.3288` | `1885.2` | `0.22 pp` | — | — | — | `12.3 s` |
+
+> **核心调参机制结论**：在退火末期强制维持 `acc_eta_floor >= 0.82` 会让二值权重在 `lr -> 0` 时持续翻转（`late_ham ≈ 0.0036`），破坏 BN 统计量与连续层精调；正确做法是保持 **`acc_eta_floor = 0.0`**，通过适度提高 `accumulator_mu`（`2.6 -> 3.2`）配合 `beta_init` 余弦升温（`1.5 -> 3.0`）将有效探索窗延展至前 ~65% 轮次，同时让最后 ~25% 轮次自然收口至 `late_ham = 0.00000`。
+
+### 5.4 50-Epoch 长程收敛最终对比（CIFAR-10, `CIFARShallowWideBNext`, `seed=2026`）
+
+| 方法 / 配方 | 协议与精度 | Final Acc | Best Acc | vs Classic 差距 | Train Loss | AUC (50ep) | Late Drop | Max `qz` | 耗时/ep | Peak Alloc |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 旧 Phase 3 基线 (`ShallowWideBNN`) | 1-pin INT8 + 4-bit acc (3-seed) | `63.33%` | — | `-19.92 pp` | — | — | `4.82 pp` | `0.998` | `39.3 s` | `4,644 MB` |
+| `v2` (`train_cifar_bnext_ising_v2.toml`) | 16-pin INT8, `stage_wise=True` | `82.29%` | `82.29%` | `-3.27 pp` | `0.3969` | `3754.8` | `2.05 pp` | `0.0046` | `16.8 s` | `1,421 MB` |
+| **`v3-fast`** (`train_cifar_bnext_ising_v3_fast.toml`) | **16-pin QCF+SplitPin INT8, `stage_wise=True`** | **`83.22%`** | **`83.22%`** | **`-2.34 pp`** | **`0.3738`** | **`3756.1`** | **`0.79 pp`** | `0.0082` | **`15.7 s`** | **`1,421 MB`** |
+| **`v3` 旗舰** (`train_cifar_bnext_ising_v3.toml`) | **16-pin QCF+SplitPin INT8, `stage_wise=False`** | **`84.87%`** | **`85.02%`** | **`-0.69 pp`** | **`0.3243`** | **`3862.0`** | **`0.61 pp`** | **`0.0047`** | `34.1 s` | `1,701 MB` |
+| `Classic STE BNext` | FP32 潜权重 + STE 参考上界 | `85.56%` | `85.68%` | `0.00 pp` | `0.2258` | `3965.2` | `0.54 pp` | — | `12.2 s` | `1,141 MB` |
+
+- **收敛趋势清晰平稳**：`v3` 旗舰在 Epoch 25 即达 `80.67%`（反超同时期 Classic `79.95%`），Epoch 40 达 `84.75%`（距 Classic `84.84%` 仅 `0.09 pp`），Epoch 45–50 稳定收敛在 **`84.84%–84.90%`**（best **`85.02%`**，终态 **`84.87%`**），在严格单标度整矩阵 16-pin INT8 约束下将与 FP32-STE 的差距由最初的 `19.92 pp` 压缩至 **`0.69 pp`**！
+- **后续可进一步探索的数学方向**（均在 INT8 精度边界内）：
+  1. 在 `v3` 上执行 3-seed 正式多种子确认（并测试 `m=32` 在 50-epoch 下的额外 `~0.3 pp` 收益）；
+  2. 为 `stage_wise=True` 探索「跨步累加器投票持续累积」（非活跃 stage 仍接收当前 batch 的 4-bit 投票但不启动求解器），有望以 `stage_wise=True` 的 `15.7 s/ep` 耗时逼近 `stage_wise=False` 的 `84.87%` 精度；
+  3. 对 `J` 引入轻度 Tikhonov 对角阻尼 $J_{\text{reg}} = J + \lambda \bar{J}_{\text{diag}} I$（仅改对角能垒、零改动 `J_0` 硬件矩阵），进一步抑制病态 batch 的非对角耦合放大。
